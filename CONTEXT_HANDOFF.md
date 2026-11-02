@@ -1053,9 +1053,24 @@ Electron 对照：
 2. 快捷键设置点“设置”后按 Fn+F8 应能录入并保存
 3. 播放设置打开“启动软件自动播放”后重启应自动播；关掉则只恢复进度
 
+## 2026-11-02 耳机插拔自动播放：系统 toggle 漏出抑制窗口
+
+- 用户现象：网页视频播放时戴上耳机，树夏Music 在已暂停状态下自动恢复播放。
+- 根因：设备变化抑制原先只覆盖 `play` / `pause`，而部分耳机链路发送 `toggle`；
+  `onGlobalCtrl` 的 `toggle` 分支无条件执行，暂停态被反转成播放。
+- 修复：新增 `src/utils/audio/mediaControlPolicy.ts` 作为纯决策层，统一处理
+  `play` / `pause` / `toggle` 与设备变化、系统唤醒、系统 pause 配对窗口；
+  `globaPlayList.ts` 按决策执行。窗口内已暂停的系统 `toggle` 忽略，在播的系统
+  `toggle` 只暂停；窗口外用户 toggle 保持原语义。
+- 回归：`mediaControlPolicy.test.ts` 三例在修复前红、修复后 3/3 通过；
+  `npx vue-tsc --noEmit` 通过。`npm run build` 仍被工作区已有的
+  `src/assets/images/song.jpg` 删除阻断，与本次改动无关。
+- 索引：`AI_INDEX.md` 新增耳机自动播放/媒体控制抑制别名；`TOP_GRAPH.md`
+  Playback And Media 与排障表已同步；Graphify 需按维护流程重建。
+
 # Ceru Music Tauri Handoff
 
-Last updated: 2026-09-29 Asia/Shanghai
+Last updated: 2026-11-02 Asia/Shanghai
 
 ## 2026-09-29 全屏多首切歌性能审计状态
 

@@ -296,6 +296,24 @@
 - **`now_playing.rs`**：`set_info` 每次系统状态更新写 `np` 时间线日志（state/rate/elapsed/title），下次排障可直接从 `/tmp/ceru-media-keys.log` 看状态有没有同步、何时被覆盖；新增 `media_diag_log` 命令。
 - **`Provider.vue` / `globalControls.ts`**：Rust 媒体键通道与 Media Session 回调的事件打上 `source=media` 标记供去重。
 - 验证：`cargo check`、`npx vue-tsc --noEmit` 通过；`npm run tauri:build:macos` 出包。待用户戴耳机实测：播放中按一次→应暂停，再按一次→应恢复；双击下一首依赖系统设置里 AirPods 双击映射为"下一首"（设置→蓝牙→AirPods→双击）。
+
+## 2026-11-02 耳机插拔自动播放修复：系统 toggle 纳入抑制策略
+
+- **现象**：网页视频正在播放时戴上耳机，树夏Music 在已暂停状态下自动恢复播放。
+- **根因**：设备变化窗口原先只拦截系统 `play` / `pause`，部分耳机/AVRCP 会发送
+  `toggle`；`onGlobalCtrl` 的 `toggle` 分支无条件调用 `togglePlayPause()`，暂停态被直接切成播放。
+- **修复**：新增纯决策模块 `src/utils/audio/mediaControlPolicy.ts`，统一处理
+  `play` / `pause` / `toggle` 与设备变化、系统唤醒、系统 pause 配对窗口；`globaPlayList.ts`
+  只执行决策结果。窗口内已暂停的系统 `toggle` 忽略，在播的系统 `toggle` 只暂停；窗口外
+  用户 toggle 行为保持不变。
+- **回归**：`src/utils/audio/mediaControlPolicy.test.ts` 用 Node 内置 test runner 覆盖
+  “设备变化 + 已暂停 + toggle”“设备变化 + 在播 + toggle”“窗口外用户 toggle”三例；
+  修复前红、修复后 3/3 通过；`npx vue-tsc --noEmit` 通过。
+- **构建备注**：`npm run build` 被工作区已有的 `src/assets/images/song.jpg` 删除阻断，
+  与本改动无关；未恢复用户已有删除。
+- 索引：新增「耳机自动播放」「戴上耳机自动播」「媒体控制抑制」别名；Playback And Media
+  流程改为 `globaPlayList.ts → mediaControlPolicy.ts`；本条维护日志。
+
 project: ceru-tauri
 project_name: Ceru Music Tauri
 project_aliases:
@@ -362,13 +380,17 @@ search_aliases:
   - 加载慢
   - 内存
   - 插件
+  - 耳机自动播放
+  - 戴上耳机自动播
+  - 媒体控制抑制
+  - mediaControlPolicy
 graph:
   json: graphify-out/graph.json
   report: graphify-out/GRAPH_REPORT.md
   html: graphify-out/graph.html
   labels: graphify-out/.graphify_labels.json
   top_graph: TOP_GRAPH.md
-last_indexed: 2026-10-16
+last_indexed: 2026-11-02
 graph_stats_source: graphify-out/GRAPH_REPORT.md
 ---
 
@@ -817,6 +839,7 @@ treating raw edge counts as exact.
 | 2026-10-17 | 星空改为安卓透明画布/DST_OUT/持续重生语义，播放贯穿化开直到主页显露后结束。 | 编译唯一 Preview 测试包；更新启动渲染路由与 Graphify 索引。 |
 | 2026-10-17 | 主页可见化开由 2.2s 提前到 1.7s，2.26s 完成显露，避免动画停顿后再进主页。 | 编译唯一 Preview 测试包；更新启动时间线与 Graphify 索引。 |
 | 2026-10-17 | 原生窗口/HTML 初始黑底消除打开闪白；播放状态提前预热并移除末帧 visibility 切换。 | 编译唯一 Preview 测试包；更新启动链路与 Graphify 索引。 |
+| 2026-11-02 | 耳机插拔自动播放：新增 `mediaControlPolicy.ts`，把设备变化/唤醒/系统 pause 窗口内的系统 `toggle` 纳入抑制；已暂停不恢复，在播只暂停。 | Node 回归 3/3、`vue-tsc` 通过；更新 Playback And Media、排障表与 Graphify。 |
 
 For every later change, append a row here and update `TOP_GRAPH.md` when the
 architecture or ownership map changes.

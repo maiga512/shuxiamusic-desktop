@@ -88,8 +88,12 @@ const AUDIO_RELOAD_COOLDOWN_MS = 1500
 const DEVICE_CHANGE_DEBOUNCE_MS = 800
 
 // 最近一次音频设备拓扑变化(耳机插拔/蓝牙连断)的时间戳。macOS 会在这类变化前后
-// 替 App 发一条系统媒体指令(拔耳机发 pause、插回发 play)，前端据此抑制"戴上又自动播"。
+// 替 App 发一条系统媒体指令(拔耳机发 pause、插回发 play/toggle)，前端据此抑制"戴上又自动播"。
 let lastAudioDeviceChangeAt = 0
+
+// 最近一次真实系统唤醒(合盖开盖、锁屏解锁、休眠唤醒)的时间戳。// macOS 唤醒后若 Now Playing 会话仍标记为 playing，会替 App 发 play 指令尝试恢复播放。// 前端据此在唤醒后一段时间内抑制所有系统来源的 play，防止"解锁 Mac 自动播放"。
+let lastSystemWakeAt = 0
+export const lastSystemWakeAtMs = (): number => lastSystemWakeAt
 export const lastAudioDeviceChangeAtMs = (): number => lastAudioDeviceChangeAt
 
 let audioStoreRef: any = null
@@ -525,6 +529,7 @@ const installListeners = () => {
   // 真实系统睡眠/唤醒（Rust 侧 NSWorkspace didWake 派发的 app-system-wake）：
   // 唤醒后 CoreAudio AO 常已静默失效，主动重建一次音频输出。
   const onSystemWake = () => {
+    lastSystemWakeAt = Date.now()
     if (!isNativePlaybackActive()) return
     void syncClockFromMpv()
     if (clockPlaying) startLocalClock()

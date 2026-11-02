@@ -144,15 +144,15 @@ error never surfaces as a playback error, so it does not trigger source switch o
 auto-next.
 
 Headphone auto-resume suppression: macOS sends the app system media commands
-around an output-device change (pause on unplug, play/pause on replug/insert).
-`globaPlayList.ts` `onGlobalCtrl` treats system-sourced (`source=media`)
-`play`/`pause` inside a suppression window as device noise: `play` is ignored and
-`pause` is pause-only (never toggles to play). The window is 6s after
-`app-audio-device-changed`/`devicechange`, plus a 4s fallback after a system
-`pause` that actually paused playback (covers earphones that plug into a USB
-interface, where the default output device does not change). Outside the window
-the existing toggle-on-`pause` semantics is kept (it compensates for stale
-Now-Playing state), and UI-initiated play/pause is never suppressed.
+around an output-device change (pause on unplug, play/pause or toggle on
+replug/insert). `globaPlayList.ts` `onGlobalCtrl` delegates `play`/`pause`/`toggle`
+decisions to `mediaControlPolicy.ts`. Inside the suppression window, system
+`play` is ignored, `pause` is pause-only, and `toggle` never resumes a paused
+track (it pauses only if playback is active). The window is 10s after
+`app-audio-device-changed`/`devicechange`, plus an 8s system-wake window and an
+8s fallback after a system `pause` that actually paused playback. Outside the
+window, user-initiated toggle behavior is unchanged and UI play/pause is never
+suppressed.
 
 Dock-bar volume is a **proportional (linear-amplitude) mapping**, because mpv's
 own `volume` property is not linear: measured on the bundled mpv v0.41
@@ -550,7 +550,7 @@ architecture. A low Tauri shell number alone does not prove lower total cost.
 | 全局背景只在首页生效、设置页看不到背景、自定义背景被整页盖住 | `src/components/GlobalBackground.vue`, `src/assets/main.css`, `src/views/settings/index.vue` | GlobalBackground 启用时往 `<head>` 注入一张 `#global-bg-transparency` 样式表，把 `#app`/`body` 变透明并覆盖 `--td-bg-color-*`；**设置页另有一套自己的不透明底色变量**（`--settings-main-bg` / `--settings-header-bg` / `--settings-sidebar-bg` / `--settings-content-bg` / `--settings-group-bg` 等，定义在 `main.css` 的 `:root` 上，特异性 (0,2,0)），首页那套覆盖管不到它。所以注入表里必须再补一段 `.main-container { --settings-*: ... !important }`——**只覆盖变量、不改 `background` 属性**，这样不用和 scoped 选择器比优先级，也不会顺手改掉边框/文字色。新增设置分类或新的 `--settings-*bg` 变量时，记得同步这张注入表 |
 | localhost memory ~400MB | `src/utils/coverThumb.ts`, `src/components/sImage.vue`, `src/views/music/find.vue`, `src-tauri/src/lib.rs` | decoded CDN covers, hover backdrop double-decode, WKWebView NSURLCache |
 | Playback CPU both sides high (`澜音` + `localhost`) | `src/utils/audio/nativePlayback.ts`, `src-tauri/src/commands/mpv_player.rs`, `src/components/Play/PlayMusic.vue`, `src/tauri-bridge.ts` | first check `mpv_set_playback_rate` ↔ `canplay` loop and `/tmp/ceru-mpv-hot.log` `set_rate=`; then lyric noise / progress clock |
-| Headphone / Now Playing keys do nothing | `src-tauri/build.rs`, `src-tauri/src/now_playing.rs`, `src/utils/audio/useSmtc.ts`, `/tmp/ceru-media-keys.log` | bundleIdentifier must be non-nil for MediaRemote routing; 10s Now Playing heartbeat; artwork cached per URL |
+| Headphone / Now Playing keys do nothing or resume a paused track | `src-tauri/build.rs`, `src-tauri/src/now_playing.rs`, `src/utils/audio/useSmtc.ts`, `src/utils/audio/mediaControlPolicy.ts`, `/tmp/ceru-media-keys.log` | bundleIdentifier must be non-nil for MediaRemote routing; 10s Now Playing heartbeat; artwork cached per URL; device-change `toggle` must be suppressed while paused |
 | Favorites list keeps jumping | `src/views/music/list.vue`, `src/components/Music/SongVirtualList.vue` | silent refresh must merge into existing row objects, never replace the array; cover directive re-observes only when the bound song really changed |
 | Plugin/source mapping is wrong | `src/utils/playlist/pluginIdentity.ts`, `src/tauri-bridge.ts` | normalized source identity, plugin registry, duplicate IDs |
 | Microphone permission denied / song recognition never prompts / 麦克风点不亮 | `src-tauri/Entitlements.plist`, `src-tauri/tauri.conf.json` (`bundle.macOS.entitlements`, `hardenedRuntime`), `src-tauri/Info.plist` (`NSMicrophoneUsageDescription`), `src-tauri/src/permissions.rs` | Hardened Runtime **requires** `com.apple.security.device.audio-input`; without it TCC denies silently (no prompt) and the UI only says "permission not enabled". CI signs ad-hoc via `APPLE_SIGNING_IDENTITY: "-"`, so this is a packaging concern — always verify on the **shipped** `.app` with `codesign -d --entitlements :-` |
