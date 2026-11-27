@@ -54,7 +54,7 @@ maiga512/shuxiamusic-release
   .github/workflows/desktop-release-public.yml
 ```
 
-该工作流在**公开仓库**申请 `ubuntu-latest` / `macos-14` / `windows-latest` Runner，
+该工作流在**公开仓库**申请 `ubuntu-latest` / `macos-15` / `windows-latest` Runner，
 直接 Checkout `maiga512/shuxiamusic-desktop` 的 `main` 或 `desktop-vX.Y.Z` 标签。
 发布仓库只保留 Release 中心 README、CHANGELOG、产品截图和工作流，不存放桌面源码副本。
 
