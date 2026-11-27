@@ -705,7 +705,7 @@
     "semantic_hash": "16159058ef0f1a309fad238b39f50561"
   },
   "src/auto-imports.d.ts": {
-    "mtime": 1795768705.6547894,
+    "mtime": 1795773979.8073454,
     "ast_hash": "6070b87b981a5dc13a984d83dc47ecc5",
     "semantic_hash": ""
   },
@@ -785,7 +785,7 @@
     "semantic_hash": ""
   },
   "src/components.d.ts": {
-    "mtime": 1795768716.2442374,
+    "mtime": 1795773992.006519,
     "ast_hash": "8158653731c2ec6a313064de0e6e8d46",
     "semantic_hash": ""
   },
@@ -1755,13 +1755,13 @@
     "semantic_hash": ""
   },
   "AI_INDEX.md": {
-    "mtime": 1795773773.3349335,
-    "ast_hash": "ff3ddcaee693e6fe9a43285c84cc2918",
+    "mtime": 1795791169.1771455,
+    "ast_hash": "993bf7a6eec190507ca134c4b220c6a3",
     "semantic_hash": ""
   },
   "CONTEXT_HANDOFF.md": {
-    "mtime": 1795773774.5097625,
-    "ast_hash": "d92a77ca1e4de399e9161907bdcd50b8",
+    "mtime": 1795791166.6798935,
+    "ast_hash": "ba41151860cdfaf3c4571f0740da4fc4",
     "semantic_hash": ""
   },
   "TOP_GRAPH.md": {
@@ -2555,8 +2555,8 @@
     "semantic_hash": ""
   },
   "scripts/prepare-mpv-runtime.mjs": {
-    "mtime": 1791730444.16682,
-    "ast_hash": "820e421c474d6570476950e02e44d699",
+    "mtime": 1795787986.6448822,
+    "ast_hash": "cc8a86a2e8d222f7b199b9d24e87244c",
     "semantic_hash": ""
   },
   "scripts/prepare-sidecar-runtime.mjs": {
@@ -2825,8 +2825,8 @@
     "semantic_hash": ""
   },
   ".github/workflows/desktop-release.yml": {
-    "mtime": 1792304015.4901118,
-    "ast_hash": "4dbb4343416376bc0ef6a7d48c153d0f",
+    "mtime": 1795787190.010415,
+    "ast_hash": "69986c89719040035edc2a371c0f7a03",
     "semantic_hash": ""
   },
   "COMPLETE_PERFORMANCE_FIX.md": {
@@ -2935,8 +2935,8 @@
     "semantic_hash": ""
   },
   "docs/RELEASE_DUAL_PLATFORM.md": {
-    "mtime": 1792304043.447992,
-    "ast_hash": "5b1ea1204c620bb3e7cf5e55008e0af5",
+    "mtime": 1795787191.0591896,
+    "ast_hash": "3c80aa4133814d36d7b5209115d104d3",
     "semantic_hash": ""
   },
   "scripts/ci/publish-gitee-local.sh": {

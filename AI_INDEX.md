@@ -390,7 +390,7 @@ graph:
   html: graphify-out/graph.html
   labels: graphify-out/.graphify_labels.json
   top_graph: TOP_GRAPH.md
-last_indexed: 2026-11-02
+last_indexed: 2026-11-27
 graph_stats_source: graphify-out/GRAPH_REPORT.md
 ---
 
@@ -845,6 +845,7 @@ treating raw edge counts as exact.
 | 2026-10-17 | 主页可见化开由 2.2s 提前到 1.7s，2.26s 完成显露，避免动画停顿后再进主页。 | 编译唯一 Preview 测试包；更新启动时间线与 Graphify 索引。 |
 | 2026-10-17 | 原生窗口/HTML 初始黑底消除打开闪白；播放状态提前预热并移除末帧 visibility 切换。 | 编译唯一 Preview 测试包；更新启动链路与 Graphify 索引。 |
 | 2026-11-02 | 耳机插拔自动播放：新增 `mediaControlPolicy.ts`，把设备变化/唤醒/系统 pause 窗口内的系统 `toggle` 纳入抑制；已暂停不恢复，在播只暂停。 | Node 回归 3/3、`vue-tsc` 通过；更新 Playback And Media、排障表与 Graphify。 |
+| 2026-11-27 | 发版 `v1.1.9`（GitHub + Gitee + 本机 `/Applications/树夏Music.app`）：CI macOS runner 由 `macos-14` 迁移至 `macos-15`，`scripts/prepare-mpv-runtime.mjs` 支持 `@rpath`/`@loader_path` 动态库解析，清理 Gitee 最旧归档 `desktop-v1.1.7` 释放 1GB 配额后双平台发版与首页同步校验通过。 | 双工作流全绿；本地 48 个二进制/dylib 无路径泄漏；更新 `AI_INDEX.md`、`CONTEXT_HANDOFF.md` 并同步 Graphify。 |
 
 For every later change, append a row here and update `TOP_GRAPH.md` when the
 architecture or ownership map changes.

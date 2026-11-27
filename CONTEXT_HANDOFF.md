@@ -2,6 +2,10 @@
 
 - **版本号同步**：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 统一由 `1.1.8` 升至 `1.1.9`（标签 `desktop-v1.1.9`）。
 - **发布内容**：启动星空顶层交叉融化并消除中段停顿；开机自动/首次手播柔和音量淡入；冷启动自动播放跳过跨重启 URL 缓存并在 `file-loaded` 后写盘；MPV/Sidecar 异步 IPC 与 `aid=auto` 自愈修复久置后台播放卡死。
+- **双平台 CI 与发布完成记录**：
+  - 将已退役的 `macos-14` runner 迁移至 `macos-15`（双仓库 `.github/workflows/desktop-release.yml` 与 `maiga512/shuxiamusic-release:.github/workflows/desktop-release-public.yml`）。
+  - 修复 `scripts/prepare-mpv-runtime.mjs` 解析 `@rpath/` / `@loader_path/` 动态库依赖，解决 Homebrew `brotli` `@rpath/libbrotlicommon.1.dylib` 在 `macos-15` 漏打包问题。
+  - GitHub 源码仓库 `Desktop Release`（`46012090930`）与发布仓库 `Desktop Release Public`（`46014862517`）均全绿完成；Gitee 清理最旧历史归档 `desktop-v1.1.7`（保留 GitHub 归档与双平台常驻插件）后，`desktop-latest`、`desktop-v1.1.9` 与双平台发布中心首页 README 已全部更新并校验通过。
 
 ## 2026-11-27 第三轮抛光：消除启动动画中段停顿（咯噔）+ 打开 APP 音量柔和淡入
 
