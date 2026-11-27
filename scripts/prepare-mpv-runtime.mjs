@@ -4,6 +4,7 @@
  * The packaged app must not depend on a system mpv install.
  */
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -90,13 +91,89 @@ const resolveMpvBinary = async () => {
   throw new Error('本机没有 mpv。先执行 brew install mpv，再打包。')
 }
 
+const getDylibId = (file) => {
+  try {
+    const output = execFileSync('otool', ['-D', file], { encoding: 'utf8' })
+    const lines = output
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+    return lines.length >= 2 ? lines[1] : ''
+  } catch {
+    return ''
+  }
+}
+
 const listLinkedLibs = (file) => {
   const output = execFileSync('otool', ['-L', file], { encoding: 'utf8' })
+  const selfId = getDylibId(file)
   return output
     .split('\n')
     .slice(1)
     .map((line) => line.trim().split(' ')[0])
-    .filter((item) => item && !item.startsWith('@') && item !== file)
+    .filter((item) => item && item !== file && (!selfId || item !== selfId))
+}
+
+const listRpaths = (file) => {
+  try {
+    const output = execFileSync('otool', ['-l', file], { encoding: 'utf8' })
+    const rpaths = []
+    let inRpath = false
+    for (const rawLine of output.split('\n')) {
+      const line = rawLine.trim()
+      if (line === 'cmd LC_RPATH') {
+        inRpath = true
+        continue
+      }
+      if (inRpath && line.startsWith('cmd ')) {
+        inRpath = false
+        continue
+      }
+      if (inRpath) {
+        const match = line.match(/^path\s+(.+?)\s+\(offset\s+\d+\)$/)
+        if (match?.[1]) {
+          if (!rpaths.includes(match[1])) rpaths.push(match[1])
+          inRpath = false
+        }
+      }
+    }
+    return rpaths
+  } catch {
+    return []
+  }
+}
+
+const resolveLinkedLib = (lib, ownerFile, execDir, rootRpaths) => {
+  const ownerDir = path.dirname(ownerFile)
+  if (lib.startsWith('/')) return lib
+  if (lib.startsWith('@loader_path/')) {
+    return path.resolve(ownerDir, lib.slice('@loader_path/'.length))
+  }
+  if (lib.startsWith('@executable_path/')) {
+    return path.resolve(execDir, lib.slice('@executable_path/'.length))
+  }
+  if (lib.startsWith('@rpath/')) {
+    const rel = lib.slice('@rpath/'.length)
+    const candidates = [
+      ...listRpaths(ownerFile),
+      ...rootRpaths,
+      ownerDir,
+      '/opt/homebrew/lib',
+      '/usr/local/lib'
+    ]
+    for (const rawRpath of candidates) {
+      let expanded = rawRpath
+      if (expanded === '@loader_path' || expanded.startsWith('@loader_path/')) {
+        expanded = path.resolve(ownerDir, expanded.slice('@loader_path'.length).replace(/^\//, ''))
+      } else if (expanded === '@executable_path' || expanded.startsWith('@executable_path/')) {
+        expanded = path.resolve(execDir, expanded.slice('@executable_path'.length).replace(/^\//, ''))
+      }
+      const candidate = path.resolve(expanded, rel)
+      if (existsSync(candidate)) return candidate
+    }
+    return ''
+  }
+  return ''
 }
 
 const shouldBundleLib = (libPath) => {
@@ -111,7 +188,10 @@ const shouldBundleLib = (libPath) => {
 }
 
 const collectLibs = (binary) => {
-  const queue = [realpath(binary)]
+  const rootReal = realpath(binary)
+  const execDir = path.dirname(rootReal)
+  const rootRpaths = listRpaths(rootReal)
+  const queue = [rootReal]
   const seenFiles = new Set()
   const libsByName = new Map()
   while (queue.length) {
@@ -125,10 +205,12 @@ const collectLibs = (binary) => {
       continue
     }
     for (const lib of linked) {
-      if (!shouldBundleLib(lib)) continue
-      const destName = path.basename(lib)
-      const realLib = realpath(lib)
-      if (!libsByName.has(destName)) libsByName.set(destName, lib)
+      const resolved = resolveLinkedLib(lib, current, execDir, rootRpaths)
+      if (!resolved || !shouldBundleLib(resolved)) continue
+      const realLib = realpath(resolved)
+      if (realLib === current) continue
+      const destName = path.basename(resolved)
+      if (!libsByName.has(destName)) libsByName.set(destName, resolved)
       if (!seenFiles.has(realLib)) queue.push(realLib)
     }
   }
@@ -151,15 +233,17 @@ const rewriteInstallNames = (file, bundledNames) => {
   const linked = listLinkedLibs(file)
   for (const lib of linked) {
     const base = path.basename(lib)
-    if (!bundledNames.has(base)) continue
+    if (!bundledNames.has(base) || lib === `@rpath/${base}`) continue
     try {
       execFileSync('install_name_tool', ['-change', lib, `@rpath/${base}`, file])
     } catch {}
-    const realLib = realpath(lib)
-    if (realLib !== lib) {
-      try {
-        execFileSync('install_name_tool', ['-change', realLib, `@rpath/${base}`, file])
-      } catch {}
+    if (lib.startsWith('/')) {
+      const realLib = realpath(lib)
+      if (realLib !== lib) {
+        try {
+          execFileSync('install_name_tool', ['-change', realLib, `@rpath/${base}`, file])
+        } catch {}
+      }
     }
   }
   try {
