@@ -39,7 +39,12 @@ const hasResolvableMediaPath = (url: string): boolean => {
       return parsed.pathname.replace(/\/+$/, '').length > 0
     }
     const path = parsed.pathname.replace(/^\/+/, '')
-    return path.length > 0
+    if (!path.length) return false
+    // 拦截把中转解析 API 当直链返回的脏地址（如 /api.php?...&types=url&... 会返回 JSON 400）
+    if (/\/api\.php$/i.test(parsed.pathname) && parsed.searchParams.get('types') === 'url') {
+      return false
+    }
+    return true
   } catch {
     return false
   }

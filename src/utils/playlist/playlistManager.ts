@@ -200,7 +200,10 @@ async function maybeApplyPlaybackFileCache(
  * @param song 歌曲对象
  * @returns 真实播放URL
  */
-export async function getSongRealUrl(song: SongList): Promise<string> {
+export async function getSongRealUrl(
+  song: SongList,
+  options: { bypassUrlCache?: boolean } = {}
+): Promise<string> {
   try {
     if ((song as any).source === 'local') {
       const id = (song as any).songmid
@@ -246,7 +249,8 @@ export async function getSongRealUrl(song: SongList): Promise<string> {
         songInfo: song as any,
         quality: qualityToTry,
         // Electron also skips durable URL cache for official podcast play URLs.
-        isCache: podcastProgram ? false : isCache
+        // 绕过 URL 缓存恢复时必须置为 false，避免 tryNodePluginUrl 又命中旧磁盘缓存。
+        isCache: podcastProgram || options.bypassUrlCache ? false : isCache
       })
 
       let playableUrl = extractPlayableUrl(urlData)

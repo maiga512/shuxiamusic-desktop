@@ -1,3 +1,36 @@
+## 2026-11-27 发版 v1.1.9：替换本机正式版并同步 GitHub + Gitee
+
+- **版本号同步**：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 统一由 `1.1.8` 升至 `1.1.9`（标签 `desktop-v1.1.9`）。
+- **发布内容**：启动星空顶层交叉融化并消除中段停顿；开机自动/首次手播柔和音量淡入；冷启动自动播放跳过跨重启 URL 缓存并在 `file-loaded` 后写盘；MPV/Sidecar 异步 IPC 与 `aid=auto` 自愈修复久置后台播放卡死。
+
+## 2026-11-27 第三轮抛光：消除启动动画中段停顿（咯噔）+ 打开 APP 音量柔和淡入
+
+- **问题一（启动动画中途咯噔一下后再进主页）**：
+  - **根因**：① 星空开场后到 320ms 时再触发 `router.replace('/home/find')`，同步挂载整棵主页 + `find.vue` + `PlayMusic.vue` 抢占动画帧；② 开场同步调用 `LocalUserDetailStore().init()`、挂载后多余发一次 `onResize()` 清空首帧星轨；③ 启动期间同时跑 `startNasSyncPoller()`、`syncFeiniuOnStartup()`、`find.vue` 缓存命中后的后台网络刷新。
+  - **修复**：`router/index.ts` 将 `/` 直接 `redirect: '/home/find'`，`main.ts` 等待 `router.isReady()`（1.5s 兜底）后第 0 帧一次性挂载主页与 `StartupSplashOverlay.vue`；Worker 与兜底渲染均在首帧预热 20 帧星轨并收紧 `deltaSec <= 0.05`，删除开场多余 `onResize()`，`WELCOME_FADE_START_MS = 1100`；NAS 同步、飞牛同步、`find.vue` 缓存命中后台刷新全部延迟至 `onWelcomeOverlayDone()` 之后。
+- **问题二（打开 APP 声音淡入，不一来就很大声）**：
+  - **修复**：`nativePlayback.ts` 新增 `fadeMpvVolumeSmooth()`（`Math.pow(t, 1.35)` 缓入曲线）与 `triggerPendingFadeInIfNeeded()`（在 `file-loaded`、`nativePlay`、`waitForNativePlaybackReady` 兜底路径多点触发，并清于 `nativeSetVolume`/停止/重置），`globaPlayList.ts` 在启动自动播放时开启 `1350ms` 淡入、未开自动播放时首次手动续播开启 `1000ms` 淡入。
+
+## 2026-11-27 第二轮重构：独立顶层启动星空交叉融化 + 重构启动自动播放
+
+- **问题一（启动动画仍停顿后再进主页）**：
+  - **根因**：① `welcomeStarfield.worker.ts` 混用 WebKit Worker 的 `requestAnimationFrame` 参数 `ts` 与 `performance.now()`（跨时基导致 `fadeStartMs` 差值跳变/锁死）；② 原遮罩挂在 `<router-view><Transition>` 内，在 `router.replace('/home/find')` 挂载主页时仍处于路由过渡和主线程首帧期。
+  - **修复**：新增 `src/components/StartupSplashOverlay.vue` 提升至 `src/App.vue` 顶层固定覆盖层（`views/welcome/index.vue` 改纯黑占位）；`welcomeStarfield.worker.ts` 与主线程兜底渲染均统一使用 `performance.now()` 时基，改为加长的两段式 `smoothstep` 交叉融化（`WELCOME_ROUTE_MOUNT_MS=320` 挂主页 → `WELCOME_FADE_START_MS=1200` 开始融化、`WELCOME_DISSOLVE_MS=1500`：黑底 `0->72%` 与标题 `0->62%` 先融开露出主页，粒子尾段 `18%->100%` 在主页上方继续穿梭后淡出，`+100ms` 卸载）；`PlayMusic.vue` 全屏预热与 `homePrefetch.ts` 通过 `onWelcomeOverlayDone()` 延后至遮罩完全卸载之后。
+- **问题二（重启后启动自动播放显示正在播但无声音/长时间无法播放）**：
+  - **实测日志根因**：① `initPlayback()` 与 `tauri-bridge.ts::tryNodePluginUrl()` 在插件还未真播成功前读写持久化 URL 缓存，冷启动命中上次会话过期的直链甚至 `api.php?...types=url`（HTTP 400 JSON）脏链；② `nativePlayback.ts` 在 `autoplay: true` 时强制发 `volume: 0` 并在 async `loadfile` 未真正 `file-loaded` 前就启动本地插值时钟与上报 `playing`（导致假播无声 ~7.5s 才触发看门狗）；③ `NODE_URL_FALLBACK_TIMEOUT_MS = 6000` 小于插件冷启动耗时（实测 8.7s）导致超时误杀；④ 未开启“启动自动播放”时仍走全套 `playSong` 解析直链。
+  - **修复**：① `playableUrl.ts` 新增 `/api.php` + `types=url` 非音频接口过滤及 `playableUrl.test.ts` 单测；② `tauri-bridge.ts` 将 `NODE_URL_FALLBACK_TIMEOUT_MS` 扩至 `15000`、`isUsableMediaUrl` 复用 `isPlayableUrl`、移除 `tryNodePluginUrl` 提前写盘、`musicUrlCache.invalidate` 联动清理内存缓存；③ `playlistManager.ts` 支持 `bypassUrlCache -> isCache:false`；④ `nativePlayback.ts` 取消 `autoplay` 下发 `volume=0`、禁止加载中假时钟空转、新增 `waitForNativePlaybackReady(5000)` 等待 `file-loaded`/缓冲确认；⑤ `globaPlayList.ts` 为 `playSong` 增加 `bypassUrlCache` / `resumeTimeOverride`，仅在真实就绪后才上报 `playing` 并回写持久化缓存，`initPlayback()` 按 `autoPlayOnLaunch` 分支，开启时先等插件系统初始化就绪（最多 2.5s）并跳过跨重启磁盘 URL 缓存、完整保留断点续播。
+- **验证**：`npx vue-tsc --noEmit` 通过；`node --experimental-strip-types --test src/utils/audio/playableUrl.test.ts src/utils/audio/mediaControlPolicy.test.ts` 5/5 通过；`npm run build` 通过；`cargo test mpv_player` 10/10 通过；`cargo check` 通过。
+
+## 2026-11-27 修复启动动画停顿感 + 久置后台后播放卡死不可恢复
+
+- **问题一（启动动画播完停顿一下再进主页）**：
+  - **根因**：① 启动挂载主页时同时跑 `initPlayback()`，而 Rust `mpv_*` 命令全是非 async 同步阻塞主线程；② 预热定时器（`PlayMusic` 1.5s、`homePrefetch` 1.2s）撞进淡出窗口；③ 遮罩捂黑 `1000ms` 后再用 `1 - p²` 曲线揭开（前半段仍高不透明、末尾骤掀）+ Worker 每帧 `shadowBlur = 24`。
+  - **修复**：`welcomeTransition.ts` 改为 `1000ms` 挂载主页 → `450ms` 准备窗口 → `720ms` 线性淡出（`1 - p`）→ `90ms` 卸载，同源绑定 `mountAt` 基准并导出 `welcomeOverlayDone`；`welcomeStarfield.worker.ts` 优先 `requestAnimationFrame`、取消淡出期加速突兀感、去 `shadowBlur`、标题居中同步线性淡化、dpr 限制 `1.5`；`initPlayback()` / `scheduleFullPlayWarmup(2200ms)` / `homePrefetch(1800ms)` 全部错峰到遮罩卸载之后。
+- **问题二（久置/后台运行久了重新点歌卡死、换源无效、哪首歌都不能播）**：
+  - **根因**：① 10:56 实机日志证实插件正常返回直链但每次加载/起播都在引擎层失败；② 实测内置 mpv 证实 `reload_audio_output` 执行 `aid=no` 后若还原失败会跨歌曲永久锁死在 `aid=false`（`core-idle=true` 无声）；③ `send_ipc_command` 无超时且同步阻塞主线程；`start_mpv_process` 不校验 socket 存活；`start_event_listener` 断开后不复位 `listener_started`；④ `disableNativePlayback` 未清 `backend`/`probePromise`，`recoverPlayback` 只换源不重启 mpv，`handlePlay` 不检查引擎健康度与过期直链。
+  - **修复**：`mpv_player.rs` 全部命令改 `async + spawn_blocking`（退出清理改 `shutdown_sync`），IPC 加 3s 超时与 `request_id` 匹配，新增 `mpv_restart`，`reload_audio_output` 还原失败兜底 `aid="auto"`，`mpv_load` 清残余 HTTP 头、强制 `aid="auto"` 并对传输错误自动重建重试一次，`start_event_listener` 以 `listener_token` 精确复位状态；`node_sidecar.rs` 增加 generation 保护的 `reset_dead_sidecar` 与断管自动重试；`nativePlayback.ts` + `globaPlayList.ts` 补全断连复位、`resetNativePlaybackEngine`、`recoverPlayback` 引擎重启自愈、`handlePlay` 久置刷新直链、以及 `coreIdle && !pausedForCache` 失速识别。
+- **验证**：`cargo test mpv_player` 10/10 通过（含新增 IPC 事件跳过/错误识别测试）、`cargo check` 通过（零新增告警）、`npx vue-tsc --noEmit` 通过、`node --experimental-strip-types --test src/utils/audio/mediaControlPolicy.test.ts` 3/3 通过；`vite build` 因工作区事先存在删除态静态资源 `src/assets/images/song.jpg`（`git status` 为 `D`）中止在资源读取阶段。未改动版本号，未自动覆盖 `/Applications/树夏Music.app`。
+
 ## 2026-10-18 v1.1.7 发布执行记录（GitHub + Gitee + 发布中心首页）
 
 - **流程**：提交 `9e46838` → 推 `main` → 打并推 `desktop-v1.1.7`。

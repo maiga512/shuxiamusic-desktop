@@ -17,6 +17,7 @@ import { useGlobalPlayStatusStore } from '@renderer/store/GlobalPlayStatus'
 import icons from '../../assets/icon_font/icons'
 const { liebiao, shengyin } = icons
 import { storeToRefs } from 'pinia'
+import { onWelcomeOverlayDone } from '@renderer/utils/navigation/welcomeTransition'
 import FullPlay from './FullPlay.vue'
 import PlaylistDrawer from './PlaylistDrawer.vue'
 import { PlayMode } from '@renderer/types/audio'
@@ -486,6 +487,8 @@ const shouldRenderFullPlay = computed(() => showFullPlay.value)
 //   1) 预取歌词播放器异步分包(与 FullPlay 内 defineAsyncComponent 相同的模块),首次打开秒解析
 //   2) 提前挂载 FullPlay 实例(show 仍保持 false,不渲染重内容、不占额外显存),先把组件创建成本付掉
 let fullPlayWarmupDone = false
+let fullPlayWarmupTimer: ReturnType<typeof setTimeout> | null = null
+let cancelWelcomeWarmupHook: (() => void) | null = null
 const warmUpFullPlay = () => {
   if (fullPlayWarmupDone) return
   fullPlayWarmupDone = true
@@ -494,14 +497,13 @@ const warmUpFullPlay = () => {
   if (!showFullPlay.value) fullPlayLoaded.value = true
 }
 const scheduleFullPlayWarmup = () => {
-  const ric = (window as any).requestIdleCallback as
-    | ((cb: () => void, opts?: { timeout: number }) => number)
-    | undefined
-  if (typeof ric === 'function') {
-    ric(() => warmUpFullPlay(), { timeout: 3000 })
-  } else {
-    setTimeout(() => warmUpFullPlay(), 1500)
-  }
+  cancelWelcomeWarmupHook = onWelcomeOverlayDone(() => {
+    cancelWelcomeWarmupHook = null
+    fullPlayWarmupTimer = setTimeout(() => {
+      fullPlayWarmupTimer = null
+      warmUpFullPlay()
+    }, 400)
+  })
 }
 
 
@@ -838,6 +840,12 @@ onUnmounted(() => {
     clearTimeout(ignorePlayerContainerClickTimer)
     ignorePlayerContainerClickTimer = null
   }
+  if (fullPlayWarmupTimer !== null) {
+    clearTimeout(fullPlayWarmupTimer)
+    fullPlayWarmupTimer = null
+  }
+  cancelWelcomeWarmupHook?.()
+  cancelWelcomeWarmupHook = null
   if (unloadFullPlayTimer !== null) {
     clearTimeout(unloadFullPlayTimer)
     unloadFullPlayTimer = null

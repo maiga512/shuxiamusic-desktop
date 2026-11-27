@@ -31,7 +31,9 @@ import {
   lastSystemWakeAtMs,
   nativeLoad,
   nativePause,
-  nativeSeek
+  nativeSeek,
+  resetNativePlaybackEngine,
+  waitForNativePlaybackReady
 } from './nativePlayback'
 
 const controlAudio = ControlAudioStore()
@@ -58,6 +60,7 @@ const songInfo = ref<Omit<SongList, 'songmid'> & { songmid: null | number | stri
 
 let pendingRestorePosition = 0
 let pendingRestoreSongId: number | string | null = null
+let launchFirstManualPlayPending = false
 let currentPlaybackErrorHandler: ((e: Event) => void) | null = null
 let currentPlaybackPlayingHandler: ((e: Event) => void) | null = null
 let pendingPlaybackErrorRequestId = 0
@@ -220,7 +223,11 @@ const isLocalStreamProxyUrl = (url: string): boolean =>
 const isRemoteCleartextHttpUrl = (url: string): boolean =>
   /^http:\/\//i.test(url) && !/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(url)
 
-const applyPlayableUrl = async (url: string, startAtOverride?: number): Promise<string> => {
+const applyPlayableUrl = async (
+  url: string,
+  startAtOverride?: number,
+  fadeOptions?: { fadeIn?: boolean; fadeInDurationMs?: number }
+): Promise<string> => {
   // mpv loadfile 对任何字符串都返回 success，坏地址（例如只带 host 的 CDN
   // 根地址）会变成"加载成功但没声音"。在这里判死，让上层继续降级/换源。
   if (!isPlayableUrl(url)) {
@@ -239,6 +246,8 @@ const applyPlayableUrl = async (url: string, startAtOverride?: number): Promise<
     autoplay: false,
     startTime,
     volume: Audio.value.volume,
+    fadeIn: Boolean(fadeOptions?.fadeIn),
+    fadeInDurationMs: fadeOptions?.fadeInDurationMs,
     headers: (songInfo.value as any)?.__nativeMedia?.headers,
     referrer: (songInfo.value as any)?.__nativeMedia?.referrer || (songInfo.value as any)?.__nativeMedia?.referer,
     userAgent: (songInfo.value as any)?.__nativeMedia?.userAgent || (songInfo.value as any)?.__nativeMedia?.user_agent
@@ -333,7 +342,7 @@ function _getQuality(song: SongList): string {
  */
 const tryUrlSequential = async (
   song: SongList,
-  options: { failedUrls?: Set<string>; skipCurrent?: boolean } = {}
+  options: { failedUrls?: Set<string>; skipCurrent?: boolean; bypassUrlCache?: boolean } = {}
 ): Promise<{ url: string; song: SongList } | null> => {
   const isAllowedUrl = (url: unknown): url is string =>
     typeof url === 'string' && !!url && !url.includes('error') && !options.failedUrls?.has(url)
@@ -342,9 +351,8 @@ const tryUrlSequential = async (
   if (_isThrottled()) {
     if (options.skipCurrent) return null
     try {
-      const url = await getSongRealUrl(toRaw(song))
+      const url = await getSongRealUrl(toRaw(song), { bypassUrlCache: options.bypassUrlCache })
       if (isAllowedUrl(url)) {
-        void _setCachedUrl(song, _getQuality(song), url)
         return { url, song }
       }
       if (url && typeof url === 'string') {
@@ -358,9 +366,8 @@ const tryUrlSequential = async (
   // 1. 当前源（只跳过"这首歌在这个源上"已确定失败的组合，不跳过整个源）
   if (!options.skipCurrent && !_isSourceHardBlocked(String(song.source || ''), song)) {
     try {
-      const url = await getSongRealUrl(toRaw(song))
+      const url = await getSongRealUrl(toRaw(song), { bypassUrlCache: options.bypassUrlCache })
       if (isAllowedUrl(url)) {
-        void _setCachedUrl(song, _getQuality(song), url)
         return { url, song }
       }
       if (url && typeof url === 'string') {
@@ -408,10 +415,8 @@ const tryUrlSequential = async (
     if (_isSourceHardBlocked(String(item.source || ''), item)) continue
     if (!isSameSongCandidate(item, song)) continue
     try {
-      const url = await getSongRealUrl(toRaw(item))
+      const url = await getSongRealUrl(toRaw(item), { bypassUrlCache: options.bypassUrlCache })
       if (isAllowedUrl(url) && (await verifyPlayableUrl(url))) {
-        // 成功后将 URL 同时缓存在主进程
-        _setCachedUrl(item, quality, url)
         return { url, song: item }
       }
       if (url && typeof url === 'string') {
@@ -466,9 +471,11 @@ const mpvBackendReady = (s: MpvState | null | undefined): boolean =>
   s?.backendReady === true || s?.backend_ready === true
 const mpvCurrentTime = (s: MpvState | null | undefined): number =>
   Number(s?.currentTime ?? s?.current_time ?? 0)
-// mpv 正在缓冲/空转（而非用户暂停）：此时音频不推进是正常现象。
+// 仅真实网络缓冲(paused_for_cache)属于正常等待；若 core_idle 却未在缓冲，可能是死链/无音轨僵死，需继续采样验证。
 const mpvBuffering = (s: MpvState | null | undefined): boolean =>
-  s?.pausedForCache === true || s?.paused_for_cache === true || s?.coreIdle === true || s?.core_idle === true
+  s?.pausedForCache === true || s?.paused_for_cache === true
+const mpvCoreIdle = (s: MpvState | null | undefined): boolean =>
+  s?.coreIdle === true || s?.core_idle === true
 const STALL_GRACE_MS = 6000 // 起播后留足缓冲时间再采样
 const STALL_SAMPLE_GAP_MS = 1500 // 两次采样间隔
 const STALL_MIN_PROGRESS = 0.3 // 间隔内真实进度推进不足视为失速
@@ -514,7 +521,7 @@ const runStallCheck = async (song: SongList, url: string, songKey: string) => {
   try {
     const s1 = (await invoke('mpv_get_state')) as MpvState
     if (!s1 || !mpvBackendReady(s1) || s1.paused === true) return
-    // 正在缓冲：进度本就不前进，不能判死链，交给下一次自然起播或 end-file。
+    // 正在网络缓冲：进度本就不前进，不能判死链，交给下一次自然起播或 end-file。
     if (mpvBuffering(s1)) return
     const t1 = mpvCurrentTime(s1)
     await new Promise((resolve) => setTimeout(resolve, STALL_SAMPLE_GAP_MS))
@@ -527,12 +534,13 @@ const runStallCheck = async (song: SongList, url: string, songKey: string) => {
     // 第二次采样若在缓冲，同样不判死链。
     if (mpvBuffering(s2)) return
     const t2 = mpvCurrentTime(s2)
-    if (t2 - t1 >= STALL_MIN_PROGRESS) {
+    const idleStuck = mpvCoreIdle(s1) && mpvCoreIdle(s2) && t2 - t1 < STALL_MIN_PROGRESS
+    if (!idleStuck && t2 - t1 >= STALL_MIN_PROGRESS) {
       // 进度正常推进：清掉本首的「已恢复」标记，允许将来再次自愈。
       if (stallRecoveredKey === songKey) stallRecoveredKey = null
       return
     }
-    // 引擎自称在播却不前进 → 死链。
+    // 引擎自称在播却不前进（或无缓冲持续 core-idle）→ 死链或引擎僵死。
     if (stallRecoveredKey === songKey) {
       // 已自动恢复过一次仍失速，不再死循环，交给自动下一首。
       mediaDiagLog('stall-watchdog', `still stalled after recovery, auto-next: ${songKey}`)
@@ -542,11 +550,20 @@ const runStallCheck = async (song: SongList, url: string, songKey: string) => {
     }
     stallRecoveredKey = songKey
     disarmStallWatchdog()
-    mediaDiagLog('stall-watchdog', `no real progress (${t1}->${t2}), re-resolving: ${songKey}`)
+    mediaDiagLog('stall-watchdog', `no real progress (${t1}->${t2}, idleStuck=${idleStuck}), re-resolving: ${songKey}`)
+    if (idleStuck) {
+      await resetNativePlaybackEngine()
+    }
+    const resumeAt = Math.max(t2 || 0, Number(pendingRestorePosition || 0))
     try {
       await _invalidateCachedUrl(song, _getQuality(song))
     } catch {}
-    void playSong(toRaw(song), { immediate: true, shouldAutoStart: () => true })
+    void playSong(toRaw(song), {
+      immediate: true,
+      shouldAutoStart: () => true,
+      bypassUrlCache: true,
+      resumeTimeOverride: resumeAt > 1 ? resumeAt : undefined
+    })
   } catch {
     // 查询失败不处理，避免误伤
   }
@@ -644,6 +661,48 @@ const getListenTogetherStore = async () => {
   return cachedLtStore
 }
 
+const findCurrentResumeTarget = (): SongList | null => {
+  const lastId = userInfo.value.lastPlaySongId
+  const lastSource = userInfo.value.lastPlaySongSource
+  if (lastId != null) {
+    const matched = list.value.find(
+      (s) =>
+        String(_getSongIdentity(s)) === String(lastId) && (!lastSource || s.source === lastSource)
+    )
+    if (matched) return matched
+  }
+  if (songInfo.value?.songmid != null) {
+    return songInfo.value as unknown as SongList
+  }
+  return list.value[0] || null
+}
+
+const replayCurrentSongFromProgress = async (): Promise<boolean> => {
+  const target = findCurrentResumeTarget()
+  if (!target) return false
+  const resumeAt = Math.max(
+    0,
+    Number(pendingRestorePosition || Audio.value.currentTime || userInfo.value.currentTime || 0)
+  )
+  if (resumeAt > 0) {
+    userInfo.value.lastPlaySongId =
+      target.songmid || target.hash || `${target.name}_${target.singer}`
+    userInfo.value.lastPlaySongSource = target.source
+    userInfo.value.currentTime = resumeAt
+  }
+  const useFirstManualFadeIn = launchFirstManualPlayPending
+  launchFirstManualPlayPending = false
+  await playSong(toRaw(target), {
+    immediate: true,
+    shouldAutoStart: () => true,
+    bypassUrlCache: true,
+    resumeTimeOverride: resumeAt > 0 ? resumeAt : undefined,
+    fadeIn: useFirstManualFadeIn,
+    fadeInDurationMs: useFirstManualFadeIn ? 1000 : undefined
+  })
+  return true
+}
+
 const handlePlay = async () => {
   cancelPendingAutoNext()
   /* 一起听:在房间且有控制权 → 发命令给服务端,不本地播放;
@@ -660,20 +719,44 @@ const handlePlay = async () => {
   }
   if (!Audio.value.url) {
     if (list.value.length > 0) {
-      const lastId = userInfo.value.lastPlaySongId
-      const lastSource = userInfo.value.lastPlaySongSource
-      const target =
-        (lastId != null &&
-          list.value.find(
-            (s) => String(_getSongIdentity(s)) === String(lastId) && (!lastSource || s.source === lastSource)
-          )) ||
-        list.value[0]
-      await playSong(target)
+      await replayCurrentSongFromProgress()
     } else {
       MessagePlugin.warning('播放列表为空，请先添加歌曲')
     }
     return
   }
+
+  // 久置/后台后，检查 native mpv 引擎是否仍处于可播状态；若已脱离、idle/stopped/error 或异常，
+  // 直接重新走 playSong 刷新直链并（必要时）重启 mpv，避免"点了没反应/换源全死"。
+  const isUsingNative = isNativePlaybackActive() || !Audio.value.audio?.getAttribute('src')
+  if (isUsingNative) {
+    let needsReload = !isNativePlaybackActive()
+    if (!needsReload) {
+      try {
+        const state = (await invoke('mpv_get_state')) as MpvState & { phase?: string }
+        if (
+          !state ||
+          !mpvBackendReady(state) ||
+          !state.url ||
+          state.phase === 'idle' ||
+          state.phase === 'stopped' ||
+          state.phase === 'error'
+        ) {
+          needsReload = true
+        }
+      } catch {
+        needsReload = true
+      }
+    }
+    if (needsReload) {
+      try {
+        if (await replayCurrentSongFromProgress()) return
+      } catch (reloadError) {
+        console.warn('[playback] 久置恢复播放失败:', reloadError)
+      }
+    }
+  }
+
   try {
     if (
       pendingRestorePosition > 0 &&
@@ -692,12 +775,19 @@ const handlePlay = async () => {
       pendingRestoreSongId = null
     }
     const startResult = start()
-    if (startResult && typeof (startResult as any).then === 'function') {
-      await startResult
+    const ok =
+      startResult && typeof (startResult as any).then === 'function' ? await startResult : true
+    if (ok === false) {
+      if (await replayCurrentSongFromProgress()) return
+      MessagePlugin.error('播放失败，请重试')
+      return
     }
     userInfo.value.wasPlaying = true
     mediaSessionController.updatePlaybackState('playing')
   } catch (error) {
+    try {
+      if (await replayCurrentSongFromProgress()) return
+    } catch {}
     MessagePlugin.error('播放失败，请重试')
   }
 }
@@ -766,8 +856,19 @@ const togglePlayPause = async () => {
 
 const playSong = async (
   song: SongList,
-  options: { immediate?: boolean; shouldAutoStart?: () => boolean } = {}
+  options: {
+    immediate?: boolean
+    shouldAutoStart?: () => boolean
+    bypassUrlCache?: boolean
+    resumeTimeOverride?: number
+    fadeIn?: boolean
+    fadeInDurationMs?: number
+  } = {}
 ) => {
+  // 用户若主动点了任何新歌，消费掉"启动后首次手动播放淡入"标记
+  if (!options.bypassUrlCache) {
+    launchFirstManualPlayPending = false
+  }
   const playbackTimingStartedAt = performance.now()
   const playbackTimingMarks: Record<string, number> = { entry: 0 }
   let playbackTimingPath = 'network'
@@ -902,19 +1003,20 @@ const playSong = async (
     if (_isThrottled()) return
     if (recoveryInFlightRequestId === requestId) return
     recoveryInFlightRequestId = requestId
+    let engineResetTried = false
     try {
       let attempt = 0
       while (attempt < MAX_RECOVERY_ATTEMPTS) {
         if (currentPlayRequestId !== requestId) return
-        // 第一轮允许重试当前源（相当于刷新直链）；之后只走候选源。
+        // 第一轮允许重试当前源（跳过可能过期的磁盘 URL 缓存）；之后只走候选源。
         const result = await tryUrlSequential(song, {
           failedUrls,
-          skipCurrent: attempt > 0
+          skipCurrent: attempt > 0,
+          bypassUrlCache: true
         })
         attempt++
         if (currentPlayRequestId !== requestId) return
         if (!result) break
-        failedUrls.add(result.url)
         if (result.song.source !== song.source) {
           replaceCurrentSongInList(song, result.song)
           applyCurrentSongInfo(result.song)
@@ -930,9 +1032,26 @@ const playSong = async (
             song
           )
         }
+        const fadeOpts = options.fadeIn
+          ? { fadeIn: true, fadeInDurationMs: options.fadeInDurationMs }
+          : undefined
+        let loaded = false
         try {
-          await applyPlayableUrl(result.url, resumeAt)
+          await applyPlayableUrl(result.url, resumeAt, fadeOpts)
+          loaded = true
         } catch {
+          if (!engineResetTried) {
+            engineResetTried = true
+            if (await resetNativePlaybackEngine()) {
+              try {
+                await applyPlayableUrl(result.url, resumeAt, fadeOpts)
+                loaded = true
+              } catch {}
+            }
+          }
+        }
+        if (!loaded) {
+          failedUrls.add(result.url)
           continue // 这条 URL 加载失败，换下一个候选
         }
         if (currentPlayRequestId !== requestId) return
@@ -941,16 +1060,53 @@ const playSong = async (
           mediaSessionController.updatePlaybackState('paused')
           return
         }
+        let startedOk = false
         try {
           const started = start()
-          if (started && typeof (started as any).then === 'function') await started
+          const ok =
+            started && typeof (started as any).then === 'function' ? await started : true
+          if (ok !== false) startedOk = true
+        } catch {}
+        if (!startedOk && !engineResetTried) {
+          engineResetTried = true
+          if (await resetNativePlaybackEngine()) {
+            try {
+              await applyPlayableUrl(result.url, resumeAt)
+              const started = start()
+              const ok =
+                started && typeof (started as any).then === 'function' ? await started : true
+              if (ok !== false) startedOk = true
+            } catch {}
+          }
+        }
+        if (startedOk) {
+          if (isNativePlaybackActive()) {
+            const ready = await waitForNativePlaybackReady(5000)
+            if (currentPlayRequestId !== requestId) return
+            if (!ready.ok) {
+              mediaDiagLog(
+                'startup-ready',
+                `recovery not ready (${ready.reason}): ${songPlaybackKey(song)}`
+              )
+              Audio.value.isPlay = false
+              pendingPlaybackErrorRequestId = 0
+              failedUrls.add(result.url)
+              await _invalidateCachedUrl(song, _getQuality(song))
+              continue
+            }
+            if (ready.reason === 'file-loaded') {
+              void _setCachedUrl(song, _getQuality(song), result.url)
+            }
+          } else {
+            void _setCachedUrl(song, _getQuality(song), result.url)
+          }
+          pendingPlaybackErrorRequestId = 0
           userInfo.value.wasPlaying = true
           mediaSessionController.updatePlaybackState('playing')
           armStallWatchdog(song, result.url)
           return // 恢复成功
-        } catch {
-          continue // 起播失败，换下一个候选
         }
+        failedUrls.add(result.url)
       }
       if (currentPlayRequestId !== requestId) return
       tryAutoNext(reason)
@@ -959,6 +1115,7 @@ const playSong = async (
     }
   }
 
+  let initialResumePosition = 0
   try {
     // 清理之前的监听器
     if (Audio.value.audio) {
@@ -972,12 +1129,20 @@ const playSong = async (
       }
     }
 
+    const resumeOverride =
+      typeof options.resumeTimeOverride === 'number' && options.resumeTimeOverride > 0
+        ? options.resumeTimeOverride
+        : 0
     const isHistoryPlay =
       song.songmid === userInfo.value.lastPlaySongId &&
       song.source === userInfo.value.lastPlaySongSource &&
       userInfo.value.currentTime !== undefined &&
       userInfo.value.currentTime > 0
-    if (isHistoryPlay && userInfo.value.currentTime !== undefined) {
+    if (resumeOverride > 0) {
+      pendingRestorePosition = resumeOverride
+      pendingRestoreSongId = song.songmid
+      userInfo.value.currentTime = 0
+    } else if (isHistoryPlay && userInfo.value.currentTime !== undefined) {
       pendingRestorePosition = userInfo.value.currentTime
       pendingRestoreSongId = song.songmid
       userInfo.value.currentTime = 0
@@ -985,6 +1150,7 @@ const playSong = async (
       pendingRestorePosition = 0
       pendingRestoreSongId = null
     }
+    initialResumePosition = pendingRestorePosition
     const previousQueueKey = getCurrentPlaybackQueueKey()
     rememberPlayedSong(previousQueueKey, getPlaybackQueueKey(song))
     if (Audio.value.isPlay) {
@@ -1025,9 +1191,9 @@ const playSong = async (
       }
     }
 
-    // 检查持久化缓存（SQLite），命中即零网络
+    // 检查持久化缓存（SQLite），冷启动/恢复重试跳过过期直链，命中即零网络
     // Podcasts always refresh from the official API; never reuse durable URL cache.
-    if (!urlToPlay && !isPodcastProgram(song)) {
+    if (!urlToPlay && !options.bypassUrlCache && !isPodcastProgram(song)) {
       const quality = _getQuality(song)
       const sqliteCachedUrl = await _getCachedUrl(song, quality)
       if (
@@ -1049,7 +1215,10 @@ const playSong = async (
     if (!urlToPlay) {
       // 顺序回退：当前源 → 搜候选 → 逐个试 URL
       markPlaybackTiming('url-request-start')
-      const result = await tryUrlSequential(song, { failedUrls })
+      const result = await tryUrlSequential(song, {
+        failedUrls,
+        bypassUrlCache: options.bypassUrlCache
+      })
       if (currentPlayRequestId !== requestId) return
       if (result) {
         urlToPlay = result.url
@@ -1065,10 +1234,15 @@ const playSong = async (
     }
     if (currentPlayRequestId !== requestId) return
 
-    // URL 可用 → 统一播放逻辑
+    // URL 可用 → 统一播放逻辑（等真实起播后再写持久化 URL 缓存）
     if (urlToPlay && !urlToPlay.includes('error')) {
-      void _setCachedUrl(song, _getQuality(song), urlToPlay)
-      urlToPlay = await applyPlayableUrl(urlToPlay)
+      urlToPlay = await applyPlayableUrl(
+        urlToPlay,
+        undefined,
+        options.fadeIn
+          ? { fadeIn: true, fadeInDurationMs: options.fadeInDurationMs }
+          : undefined
+      )
       if (currentPlayRequestId !== requestId) return
       markPlaybackTiming('src-set')
       try {
@@ -1115,16 +1289,55 @@ const playSong = async (
     }
     markPlaybackTiming('play-called')
     const playbackStart = start()
-    if (playbackStart && typeof (playbackStart as any).then === 'function') {
-      ;(playbackStart as Promise<any>)
-        .then(() => markPlaybackTiming('play-resolved'))
-        .catch(() => {})
-    }
-    playbackStart.catch(() => {
-      if (currentPlayRequestId !== requestId) return
+    const startedOk =
+      playbackStart && typeof (playbackStart as any).then === 'function'
+        ? await (playbackStart as Promise<any>)
+        : true
+    if (currentPlayRequestId !== requestId) return
+    if (startedOk === false) {
+      Audio.value.isPlay = false
+      pendingPlaybackErrorRequestId = 0
       failedUrls.add(urlToPlay)
-      void recoverPlayback('起播失败')
-    })
+      await recoverPlayback(
+        '起播失败',
+        initialResumePosition > 0
+          ? initialResumePosition
+          : Math.max(0, Number(Audio.value.currentTime) || 0)
+      )
+      return
+    }
+
+    if (isNativePlaybackActive()) {
+      const ready = await waitForNativePlaybackReady(5000)
+      if (currentPlayRequestId !== requestId) return
+      if (!ready.ok) {
+        mediaDiagLog(
+          'startup-ready',
+          `not ready (${ready.reason}), recovering: ${songPlaybackKey(song)}`
+        )
+        Audio.value.isPlay = false
+        pendingPlaybackErrorRequestId = 0
+        failedUrls.add(urlToPlay)
+        await _invalidateCachedUrl(song, _getQuality(song))
+        await recoverPlayback(
+          '起播加载失败',
+          initialResumePosition > 0
+            ? initialResumePosition
+            : Math.max(0, Number(Audio.value.currentTime) || 0)
+        )
+        return
+      }
+      if (ready.reason === 'file-loaded') {
+        void _setCachedUrl(song, _getQuality(song), urlToPlay)
+      }
+    } else {
+      void _setCachedUrl(song, _getQuality(song), urlToPlay)
+    }
+
+    pendingPlaybackErrorRequestId = 0
+    markPlaybackTiming('play-resolved')
+    userInfo.value.wasPlaying = true
+    mediaSessionController.updatePlaybackState('playing')
     // 起播后布防失速看门狗：mpv 自称 playing 却不推进真实进度时自愈/切下一首。
     armStallWatchdog(song, urlToPlay)
     // 启动后预取下一首：<audio> 模式写副槽做无感过渡；mpv 模式没有双槽，
@@ -1187,7 +1400,12 @@ const playSong = async (
     // 因为 URL 加载异常发生在 start() 之前，绕过了后面的 play().catch。
     if (urlToPlay) failedUrls.add(urlToPlay)
     flushPlaybackTiming('failed')
-    await recoverPlayback('播放歌曲失败')
+    await recoverPlayback(
+      '播放歌曲失败',
+      initialResumePosition > 0
+        ? initialResumePosition
+        : Math.max(0, Number(Audio.value.currentTime) || 0)
+    )
     isLoadingSong.value = false
   } finally {
     // 只有当前请求才能关闭 loading
@@ -1237,10 +1455,14 @@ const tryAutoNext = (reason: string) => {
     reason.includes('频率') ||
     reason.includes('限制')
   ) {
+    Audio.value.isPlay = false
+    mediaSessionController.updatePlaybackState('paused')
     showPlaybackError(failureMessage)
     return
   }
   if (list.value.length <= 1 || playMode.value === PlayMode.SINGLE) {
+    Audio.value.isPlay = false
+    mediaSessionController.updatePlaybackState('paused')
     showPlaybackError(failureMessage)
     return
   }
@@ -1252,6 +1474,8 @@ const tryAutoNext = (reason: string) => {
   // 对齐 Electron：允许有限次自动跳过，但不是无限连跳。
   // 前 2 次失败可继续尝试；达到 limit 或 10 次后停下。
   if ((autoNextCount.value >= limit || autoNextCount.value >= 10) && autoNextCount.value > 2) {
+    Audio.value.isPlay = false
+    mediaSessionController.updatePlaybackState('paused')
     showPlaybackError(
       `自动下一首失败：${autoNextCount.value}/${limit > 10 ? 10 : limit}次。原因：${reason}`
     )
@@ -1836,52 +2060,67 @@ const initPlayback = async () => {
         (userInfo.value.lastPlaySongSource ? song.source === userInfo.value.lastPlaySongSource : true)
     )
     if (lastPlayedSong) {
-      // UI 立即更新
-      songInfo.value = { ...lastPlayedSong }
-      Audio.value.isPlay = false
-      // 完全关闭后重启：只恢复上次的歌和进度，是否自动起播仅由「启动软件后自动播放」
-      // 决定，不再因为「退出时正在播」而续播（有意与安卓端行为不一致）。
-      // 缩小/恢复窗口不会重跑本初始化，所以暂停状态按运行时的 isPlay 原样保持。
-      mediaSessionController.updatePlaybackState('paused')
+      const restoreTime = Math.max(0, Number(userInfo.value.currentTime || 0))
+      const shouldAutoStart = Boolean(usePlaySetting().autoPlayOnLaunch)
 
-      const restoreTime = Number(userInfo.value.currentTime || 0)
+      // 收藏锚点与 UI 元数据立即就位
+      globalPlayStatus.setFavoriteAnchor((lastPlayedSong as any)._originalIdentity || lastPlayedSong)
+      applyCurrentSongInfo(lastPlayedSong)
+      Audio.value.isPlay = false
+      mediaSessionController.updatePlaybackState('paused')
+      mediaSessionController.updateMetadata(
+        {
+          title: lastPlayedSong.name,
+          artist: lastPlayedSong.singer,
+          album: lastPlayedSong.albumName || '未知专辑',
+          artworkUrl: lastPlayedSong.img || defaultCoverImg
+        },
+        lastPlayedSong
+      )
+
       if (restoreTime > 0) {
         pendingRestorePosition = restoreTime
-        pendingRestoreSongId = userInfo.value.lastPlaySongId
+        pendingRestoreSongId = lastPlaySongId
         Audio.value.currentTime = restoreTime
+      } else {
+        pendingRestorePosition = 0
+        pendingRestoreSongId = null
+        Audio.value.currentTime = 0
       }
 
-      // 启动恢复复用正常点播链：缓存命中、当前源刷新、候选音源回退和失败后的自动下一首。
-      const shouldAutoStart = usePlaySetting().autoPlayOnLaunch
-      // 启动时插件 worker 可能还没完全预热，第一次 URL 解析可能失败。
-      // 加一次延迟重试，让 sidecar 初始化完成后再试。
-      try {
-        await playSong(toRaw(lastPlayedSong), {
+      if (shouldAutoStart) {
+        // 先确保插件体系完成冷启动初始化（最多等待 2.5s 兜底），避免首播撞上 worker 未就绪
+        await Promise.race([
+          window.electron?.ipcRenderer?.invoke?.('service-plugin-initialize-system').catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 2500))
+        ])
+
+        const startupPlayOpts = {
           immediate: true,
-          shouldAutoStart: () => shouldAutoStart
-        })
-      } catch (firstError) {
-        console.warn('[playback] 启动恢复首播失败，2s 后重试:', firstError)
-        await new Promise((resolve) => setTimeout(resolve, 2000))
-        try {
-          await playSong(toRaw(lastPlayedSong), {
-            immediate: true,
-            shouldAutoStart: () => shouldAutoStart
-          })
-        } catch (retryError) {
-          console.error('[playback] 启动恢复重试仍失败:', retryError)
+          shouldAutoStart: () => true,
+          // 冷启动跨重启跳过磁盘 URL 缓存，直接取新鲜可用直链并等真实 file-loaded 确认
+          bypassUrlCache: true,
+          resumeTimeOverride: restoreTime > 0 ? restoreTime : undefined,
+          // 打开 APP 自动起播时从 0 柔和淡入到目标音量，避免突兀响起
+          fadeIn: true,
+          fadeInDurationMs: 1350
         }
+        try {
+          await playSong(toRaw(lastPlayedSong), startupPlayOpts)
+        } catch (firstError) {
+          console.warn('[playback] 启动恢复自动播放失败，1.5s 后重试:', firstError)
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          try {
+            await playSong(toRaw(lastPlayedSong), startupPlayOpts)
+          } catch (retryError) {
+            console.error('[playback] 启动恢复自动播放重试仍失败:', retryError)
+            Audio.value.isPlay = false
+            mediaSessionController.updatePlaybackState('paused')
+          }
+        }
+      } else {
+        launchFirstManualPlayPending = true
       }
-
-
-      // SMTC 元数据更新
-      mediaSessionController.updateMetadata({
-        title: lastPlayedSong.name,
-        artist: lastPlayedSong.singer,
-        album: lastPlayedSong.albumName || '未知专辑',
-        artworkUrl: lastPlayedSong.img || defaultCoverImg
-      }, lastPlayedSong)
-
     }
   }
   startPlaybackPositionTracking()

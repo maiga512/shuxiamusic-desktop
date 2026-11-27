@@ -34,6 +34,7 @@ struct NodeSidecarState {
     child: Mutex<Option<Child>>,
     pending: Mutex<HashMap<String, mpsc::Sender<Result<Value, String>>>>,
     seq: AtomicU64,
+    generation: AtomicU64,
 }
 
 impl NodeSidecarState {
@@ -43,11 +44,34 @@ impl NodeSidecarState {
             child: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
         }
     }
 
     fn next_id(&self) -> String {
         format!("sidecar-{}", self.seq.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+fn reset_dead_sidecar(state: &Arc<NodeSidecarState>, expected_generation: Option<u64>, reason: &str) {
+    if let Some(expected) = expected_generation {
+        if state.generation.load(Ordering::SeqCst) != expected {
+            return;
+        }
+    }
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut stdin) = state.stdin.lock() {
+        *stdin = None;
+    }
+    if let Ok(mut child_guard) = state.child.lock() {
+        if let Some(mut child) = child_guard.take() {
+            process_util::kill_and_wait(&mut child);
+        }
+    }
+    if let Ok(mut pending) = state.pending.lock() {
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
     }
 }
 
@@ -277,6 +301,7 @@ fn spawn_sidecar(app: AppHandle, state: Arc<NodeSidecarState>) -> Result<(), Str
         .lock()
         .map_err(|_| "sidecar stdin lock poisoned".to_string())? = Some(stdin);
 
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let stdout_state = state.clone();
     let stdout_app = app.clone();
     std::thread::spawn(move || {
@@ -298,11 +323,7 @@ fn spawn_sidecar(app: AppHandle, state: Arc<NodeSidecarState>) -> Result<(), Str
                 }
             }
         }
-        if let Ok(mut child_guard) = stdout_state.child.lock() {
-            if let Some(child) = child_guard.as_mut() {
-                let _ = child.try_wait();
-            }
-        }
+        reset_dead_sidecar(&stdout_state, Some(generation), "sidecar 进程已退出");
     });
 
     if let Some(stderr) = stderr {
@@ -373,17 +394,7 @@ fn handle_sidecar_message(app: &AppHandle, state: &Arc<NodeSidecarState>, messag
 
 pub fn shutdown() {
     let state = sidecar_state();
-    if let Ok(mut stdin) = state.stdin.lock() {
-        *stdin = None;
-    }
-    if let Ok(mut child_guard) = state.child.lock() {
-        if let Some(mut child) = child_guard.take() {
-            process_util::kill_and_wait(&mut child);
-        }
-    }
-    if let Ok(mut pending) = state.pending.lock() {
-        pending.clear();
-    }
+    reset_dead_sidecar(state, None, "sidecar 已关闭");
 }
 
 pub fn init(app: &AppHandle) {
@@ -403,45 +414,75 @@ pub(crate) fn node_sidecar_request_blocking(
     payload: Value,
 ) -> Result<Value, String> {
     let state = sidecar_state().clone();
-    spawn_sidecar(app, state.clone())?;
+    let mut last_error: Option<String> = None;
 
-    let id = state.next_id();
-    let request = SidecarRequest {
-        id: id.clone(),
-        method,
-        payload,
-    };
-    let line =
-        serde_json::to_string(&request).map_err(|e| format!("序列化 sidecar 请求失败: {e}"))?;
-    let (tx, rx) = mpsc::channel();
-    state
-        .pending
-        .lock()
-        .map_err(|_| "sidecar pending lock poisoned".to_string())?
-        .insert(id.clone(), tx);
+    for attempt in 0..2 {
+        spawn_sidecar(app.clone(), state.clone())?;
+        let gen = state.generation.load(Ordering::SeqCst);
+        let id = state.next_id();
+        let request = SidecarRequest {
+            id: id.clone(),
+            method: method.clone(),
+            payload: payload.clone(),
+        };
+        let line =
+            serde_json::to_string(&request).map_err(|e| format!("序列化 sidecar 请求失败: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        state
+            .pending
+            .lock()
+            .map_err(|_| "sidecar pending lock poisoned".to_string())?
+            .insert(id.clone(), tx);
 
-    let write_result = state
-        .stdin
-        .lock()
-        .map_err(|_| "sidecar stdin lock poisoned".to_string())?
-        .as_mut()
-        .ok_or_else(|| "sidecar stdin 未就绪".to_string())
-        .and_then(|stdin| {
-            stdin
-                .write_all(format!("{line}\n").as_bytes())
-                .and_then(|_| stdin.flush())
-                .map_err(|e| format!("写入 sidecar 请求失败: {e}"))
-        });
+        let write_result = state
+            .stdin
+            .lock()
+            .map_err(|_| "sidecar stdin lock poisoned".to_string())?
+            .as_mut()
+            .ok_or_else(|| "sidecar stdin 未就绪".to_string())
+            .and_then(|stdin| {
+                stdin
+                    .write_all(format!("{line}\n").as_bytes())
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| format!("写入 sidecar 请求失败: {e}"))
+            });
 
-    if let Err(error) = write_result {
-        if let Ok(mut pending) = state.pending.lock() {
-            pending.remove(&id);
+        if let Err(error) = write_result {
+            if let Ok(mut pending) = state.pending.lock() {
+                pending.remove(&id);
+            }
+            reset_dead_sidecar(&state, Some(gen), &error);
+            last_error = Some(error);
+            if attempt == 0 {
+                continue;
+            }
+            return Err(last_error.unwrap_or_else(|| "写入 sidecar 请求失败".to_string()));
         }
-        return Err(error);
+
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(mut pending) = state.pending.lock() {
+                    pending.remove(&id);
+                }
+                let reason = "sidecar 进程已退出".to_string();
+                reset_dead_sidecar(&state, Some(gen), &reason);
+                last_error = Some(reason);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(last_error.unwrap_or_else(|| "sidecar 进程已退出".to_string()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut pending) = state.pending.lock() {
+                    pending.remove(&id);
+                }
+                return Err("sidecar 请求超时".to_string());
+            }
+        }
     }
 
-    rx.recv_timeout(Duration::from_secs(30))
-        .map_err(|_| "sidecar 请求超时".to_string())?
+    Err(last_error.unwrap_or_else(|| "sidecar 请求失败".to_string()))
 }
 
 #[tauri::command]

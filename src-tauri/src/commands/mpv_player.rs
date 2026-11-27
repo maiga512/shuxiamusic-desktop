@@ -35,6 +35,7 @@ static HOT_SET_VOLUME: AtomicU64 = AtomicU64::new(0);
 static HOT_SET_FILTERS: AtomicU64 = AtomicU64::new(0);
 static HOT_SET_RATE: AtomicU64 = AtomicU64::new(0);
 static HOT_LOG_STARTED: AtomicU64 = AtomicU64::new(0);
+static NEXT_IPC_REQUEST_ID: AtomicU64 = AtomicU64::new(1000);
 
 fn ensure_hot_logger() {
     if !cfg!(debug_assertions) {
@@ -250,6 +251,7 @@ struct MpvRuntime {
     child: Option<Child>,
     ipc_path: String,
     listener_started: bool,
+    listener_token: u64,
     applied_filters: Vec<(String, String)>,
 }
 
@@ -259,6 +261,7 @@ impl Default for MpvRuntime {
             child: None,
             ipc_path: String::new(),
             listener_started: false,
+            listener_token: 0,
             applied_filters: Vec::new(),
         }
     }
@@ -463,12 +466,43 @@ fn resolve_mpv_binary(app: Option<&AppHandle>) -> PathBuf {
     PathBuf::from("mpv")
 }
 
+fn is_ipc_endpoint_ready(path: &str) -> bool {
+    if path.is_empty() || fs::metadata(path).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        return UnixStream::connect(path).is_ok();
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_ipc_transport_error(error: &str) -> bool {
+    error.contains("连接 mpv IPC 失败")
+        || error.contains("写入 mpv IPC 失败")
+        || error.contains("读取 mpv IPC 响应失败")
+        || error.contains("mpv IPC 连接已提前关闭")
+        || error.contains("mpv IPC 未返回匹配响应")
+        || error.contains("mpv IPC socket 未就绪")
+        || error.contains("配置 mpv IPC 超时失败")
+}
+
 fn start_mpv_process(app: AppHandle, runtime: &mut MpvRuntime) -> Result<(), String> {
     if let Some(child) = runtime.child.as_mut() {
-        if is_child_running(child) {
+        if is_child_running(child) && is_ipc_endpoint_ready(&runtime.ipc_path) {
             return Ok(());
         }
     }
+    if let Some(mut stale) = runtime.child.take() {
+        let _ = stale.kill();
+        let _ = stale.wait();
+    }
+    runtime.listener_started = false;
+    runtime.listener_token = runtime.listener_token.saturating_add(1);
+    runtime.applied_filters.clear();
 
     let ipc_path = mpv_socket_path(&app)?;
     let _ = fs::remove_file(&ipc_path);
@@ -530,6 +564,10 @@ fn start_mpv_process(app: AppHandle, runtime: &mut MpvRuntime) -> Result<(), Str
     runtime.applied_filters.clear();
 
     if !wait_for_socket(&ipc_path) {
+        if let Some(mut failed) = runtime.child.take() {
+            let _ = failed.kill();
+            let _ = failed.wait();
+        }
         return Err("mpv IPC socket 未就绪".to_string());
     }
 
@@ -552,20 +590,45 @@ fn send_ipc_command(path: &str, command: Value) -> Result<Value, String> {
     HOT_IPC_CONNECTS.fetch_add(1, Ordering::Relaxed);
     let mut stream =
         UnixStream::connect(path).map_err(|error| format!("连接 mpv IPC 失败: {}", error))?;
-    let payload = json!({ "command": command }).to_string();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|error| format!("配置 mpv IPC 超时失败: {}", error))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|error| format!("配置 mpv IPC 超时失败: {}", error))?;
+    let req_id = NEXT_IPC_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let payload = json!({ "command": command, "request_id": req_id }).to_string();
     stream
         .write_all(format!("{}\n", payload).as_bytes())
         .map_err(|error| format!("写入 mpv IPC 失败: {}", error))?;
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|error| format!("读取 mpv IPC 响应失败: {}", error))?;
-    if line.trim().is_empty() {
-        return Ok(json!({}));
+    let mut matched: Option<Value> = None;
+    for _ in 0..64 {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("读取 mpv IPC 响应失败: {}", error))?;
+        if read == 0 {
+            return Err("mpv IPC 连接已提前关闭".to_string());
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = serde_json::from_str::<Value>(&line)
+            .map_err(|error| format!("解析 mpv IPC 响应失败: {}", error))?;
+        if response.get("event").is_some()
+            && response.get("request_id").and_then(Value::as_u64) != Some(req_id)
+        {
+            continue;
+        }
+        if response.get("request_id").and_then(Value::as_u64) == Some(req_id)
+            || response.get("error").is_some()
+        {
+            matched = Some(response);
+            break;
+        }
     }
-    let response = serde_json::from_str::<Value>(&line)
-        .map_err(|error| format!("解析 mpv IPC 响应失败: {}", error))?;
+    let response = matched.ok_or_else(|| "mpv IPC 未返回匹配响应".to_string())?;
     if response
         .get("error")
         .and_then(Value::as_str)
@@ -1073,7 +1136,10 @@ fn get_runtime_ipc_path(app: AppHandle) -> Result<String, String> {
     start_mpv_process(app.clone(), &mut runtime)?;
     if !runtime.listener_started {
         runtime.listener_started = true;
-        start_event_listener(app, runtime.ipc_path.clone(), current_generation());
+        runtime.listener_token = runtime.listener_token.saturating_add(1);
+        let token = runtime.listener_token;
+        let ipc_path = runtime.ipc_path.clone();
+        start_event_listener(app, ipc_path, current_generation(), token);
     }
     Ok(runtime.ipc_path.clone())
 }
@@ -1094,6 +1160,8 @@ fn apply_http_options(path: &str, request: &MpvLoadRequest) -> Result<(), String
         .filter(|value| !value.is_empty())
     {
         let _ = set_property(path, "referrer", json!(referrer))?;
+    } else {
+        let _ = set_property(path, "referrer", json!(""));
     }
 
     let header_fields = request
@@ -1111,6 +1179,8 @@ fn apply_http_options(path: &str, request: &MpvLoadRequest) -> Result<(), String
         .collect::<Vec<_>>();
     if !header_fields.is_empty() {
         let _ = set_property(path, "http-header-fields", json!(header_fields))?;
+    } else {
+        let _ = set_property(path, "http-header-fields", json!([]));
     }
     Ok(())
 }
@@ -1141,7 +1211,10 @@ fn reload_audio_output(path: &str) -> Result<(), String> {
         _ => return Ok(()),
     };
     set_property(path, "aid", json!("no"))?;
-    set_property(path, "aid", restore)?;
+    if let Err(err) = set_property(path, "aid", restore) {
+        let _ = set_property(path, "aid", json!("auto"));
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1156,12 +1229,32 @@ fn refresh_time_pos(path: &str) {
     }
 }
 
+fn mark_listener_stopped_if_current(listener_token: u64) -> bool {
+    let mut runtime = match runtime_store().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if runtime.listener_token != listener_token {
+        return false;
+    }
+    runtime.listener_started = false;
+    true
+}
+
 #[cfg(unix)]
-fn start_event_listener(app: AppHandle, ipc_path: String, listener_generation: u64) {
+fn start_event_listener(
+    app: AppHandle,
+    ipc_path: String,
+    listener_generation: u64,
+    listener_token: u64,
+) {
     thread::spawn(move || {
         let stream = match UnixStream::connect(&ipc_path) {
             Ok(stream) => stream,
             Err(error) => {
+                if !mark_listener_stopped_if_current(listener_token) {
+                    return;
+                }
                 let message = format!("mpv 事件监听连接失败: {}", error);
                 apply_error("listen", &message);
                 emit_error_event(&app, "mpv_listen_failed", &message);
@@ -1171,6 +1264,9 @@ fn start_event_listener(app: AppHandle, ipc_path: String, listener_generation: u
         let mut writer = match stream.try_clone() {
             Ok(writer) => writer,
             Err(error) => {
+                if !mark_listener_stopped_if_current(listener_token) {
+                    return;
+                }
                 let message = format!("mpv 事件监听克隆失败: {}", error);
                 apply_error("listen", &message);
                 emit_error_event(&app, "mpv_listen_failed", &message);
@@ -1201,6 +1297,9 @@ fn start_event_listener(app: AppHandle, ipc_path: String, listener_generation: u
             handle_mpv_event(&app, payload, listener_generation);
         }
 
+        if !mark_listener_stopped_if_current(listener_token) {
+            return;
+        }
         let message = "mpv IPC 事件连接已断开".to_string();
         apply_error("listen", &message);
         emit_error_event(&app, "mpv_ipc_disconnected", &message);
@@ -1208,7 +1307,13 @@ fn start_event_listener(app: AppHandle, ipc_path: String, listener_generation: u
 }
 
 #[cfg(not(unix))]
-fn start_event_listener(_app: AppHandle, _ipc_path: String, _listener_generation: u64) {}
+fn start_event_listener(
+    _app: AppHandle,
+    _ipc_path: String,
+    _listener_generation: u64,
+    _listener_token: u64,
+) {
+}
 
 fn handle_mpv_event(app: &AppHandle, payload: Value, _listener_generation: u64) {
     let event = payload
@@ -1328,8 +1433,55 @@ pub fn init(app: &AppHandle) {
     emit_state_event(app, "init");
 }
 
-#[tauri::command]
-pub fn mpv_init(app: AppHandle) -> Result<MpvSnapshot, String> {
+async fn run_mpv_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|error| format!("mpv 任务执行失败: {}", error))?
+}
+
+pub fn shutdown_sync(app: &AppHandle) -> MpvSnapshot {
+    // 直接终止已持有的子进程，不在退出路径等待 MPV IPC 响应。MPV 是本进程创建的
+    // 直接子进程，kill + wait 能可靠回收它，也避免 IPC 卡住导致退出后继续播放。
+    let child = {
+        let mut runtime = match runtime_store().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let child = runtime.child.take();
+        runtime.ipc_path.clear();
+        runtime.listener_started = false;
+        runtime.listener_token = runtime.listener_token.saturating_add(1);
+        runtime.applied_filters.clear();
+        child
+    };
+
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let snapshot = update_state(|state| {
+        state.backend_ready = false;
+        state.phase = MpvPhase::Stopped;
+        state.paused = true;
+        state.last_action = Some("shutdown".to_string());
+    });
+    emit_state_event(app, "shutdown");
+    snapshot
+}
+
+fn restart_mpv_sync(app: &AppHandle) -> Result<MpvSnapshot, String> {
+    let _ = shutdown_sync(app);
+    get_runtime_ipc_path(app.clone())?;
+    emit_state_event(app, "restart");
+    Ok(snapshot())
+}
+
+fn mpv_init_sync(app: AppHandle) -> Result<MpvSnapshot, String> {
     match get_runtime_ipc_path(app.clone()) {
         Ok(_) => {
             emit_state_event(&app, "init");
@@ -1344,24 +1496,20 @@ pub fn mpv_init(app: AppHandle) -> Result<MpvSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn mpv_load(app: AppHandle, request: MpvLoadRequest) -> Result<MpvSnapshot, String> {
-    let url = request.url.trim().to_string();
-    if url.is_empty() {
-        let message = "音频 URL 不能为空".to_string();
-        apply_error("load", &message);
-        emit_error_event(&app, "invalid_url", &message);
-        return Err(message);
-    }
+pub async fn mpv_init(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_init_sync(app)).await
+}
 
-    let path = match get_runtime_ipc_path(app.clone()) {
-        Ok(path) => path,
-        Err(error) => {
-            apply_error("load", &error);
-            emit_error_event(&app, "mpv_init_failed", &error);
-            return Err(error);
-        }
-    };
-
+fn mpv_load_once(
+    app: &AppHandle,
+    path: &str,
+    request: &MpvLoadRequest,
+    url: &str,
+) -> Result<MpvSnapshot, String> {
+    let generation = update_state(|state| {
+        state.generation = state.generation.saturating_add(1);
+    })
+    .generation;
     let volume = request
         .volume
         .unwrap_or_else(|| snapshot().volume)
@@ -1371,19 +1519,13 @@ pub fn mpv_load(app: AppHandle, request: MpvLoadRequest) -> Result<MpvSnapshot, 
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(1.0)
         .clamp(0.25, 4.0);
-    let generation = update_state(|state| {
-        state.generation = state.generation.saturating_add(1);
-    })
-    .generation;
-    if let Err(error) = apply_http_options(&path, &request) {
-        apply_error("load", &error);
-        emit_error_event(&app, "mpv_options_failed", &error);
-        return Err(error);
-    }
-    let _ = set_property(&path, "volume", json!(volume))?;
-    let _ = set_property(&path, "audio-pitch-correction", json!(true))?;
-    let _ = set_property(&path, "speed", json!(playback_rate))?;
-    let _ = set_property(&path, "pause", json!(!request.autoplay.unwrap_or(true)))?;
+
+    apply_http_options(path, request)?;
+    let _ = set_property(path, "aid", json!("auto"));
+    let _ = set_property(path, "volume", json!(volume))?;
+    let _ = set_property(path, "audio-pitch-correction", json!(true))?;
+    let _ = set_property(path, "speed", json!(playback_rate))?;
+    let _ = set_property(path, "pause", json!(!request.autoplay.unwrap_or(true)))?;
 
     let start_time = request.start_time_seconds.unwrap_or(0.0).max(0.0);
     // loadfile 返回时文件还在异步打开，紧接着发 seek 会得到
@@ -1400,17 +1542,13 @@ pub fn mpv_load(app: AppHandle, request: MpvLoadRequest) -> Result<MpvSnapshot, 
     } else {
         vec![json!("loadfile"), json!(url), json!("replace")]
     };
-    if let Err(error) = command(&path, load_args) {
-        apply_error("load", &error);
-        emit_error_event(&app, "mpv_load_failed", &error);
-        return Err(error);
-    }
+    command(path, load_args)?;
 
     let snapshot = update_state(|state| {
         state.backend = MPV_BACKEND.to_string();
         state.backend_ready = true;
         state.phase = MpvPhase::Loading;
-        state.url = Some(url);
+        state.url = Some(url.to_string());
         state.current_time = start_time;
         state.duration = None;
         state.volume = volume;
@@ -1420,14 +1558,66 @@ pub fn mpv_load(app: AppHandle, request: MpvLoadRequest) -> Result<MpvSnapshot, 
         state.last_action = Some("load".to_string());
         state.last_error = None;
     });
-    emit_state_event(&app, "load");
-    emit_progress_event(&app, "load");
+    emit_state_event(app, "load");
+    emit_progress_event(app, "load");
     Ok(snapshot)
 }
 
+fn mpv_load_sync(app: AppHandle, request: MpvLoadRequest) -> Result<MpvSnapshot, String> {
+    let url = request.url.trim().to_string();
+    if url.is_empty() {
+        let message = "音频 URL 不能为空".to_string();
+        apply_error("load", &message);
+        emit_error_event(&app, "invalid_url", &message);
+        return Err(message);
+    }
+
+    let mut last_error = String::new();
+    for attempt in 0..2 {
+        let path = match get_runtime_ipc_path(app.clone()) {
+            Ok(path) => path,
+            Err(error) => {
+                if attempt == 0 && is_ipc_transport_error(&error) {
+                    let _ = restart_mpv_sync(&app);
+                    last_error = error;
+                    continue;
+                }
+                apply_error("load", &error);
+                emit_error_event(&app, "mpv_init_failed", &error);
+                return Err(error);
+            }
+        };
+
+        match mpv_load_once(&app, &path, &request, &url) {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => {
+                if attempt == 0 && is_ipc_transport_error(&error) {
+                    let _ = restart_mpv_sync(&app);
+                    last_error = error;
+                    continue;
+                }
+                apply_error("load", &error);
+                emit_error_event(&app, "mpv_load_failed", &error);
+                return Err(error);
+            }
+        }
+    }
+
+    apply_error("load", &last_error);
+    emit_error_event(&app, "mpv_load_failed", &last_error);
+    Err(last_error)
+}
+
 #[tauri::command]
-pub fn mpv_play(app: AppHandle) -> Result<MpvSnapshot, String> {
+pub async fn mpv_load(app: AppHandle, request: MpvLoadRequest) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_load_sync(app, request)).await
+}
+
+fn mpv_play_sync(app: AppHandle) -> Result<MpvSnapshot, String> {
     let path = get_runtime_ipc_path(app.clone())?;
+    if matches!(ipc_property_value(&path, "aid"), Some(Value::Bool(false))) {
+        let _ = set_property(&path, "aid", json!("auto"));
+    }
     let _ = set_property(&path, "pause", json!(false))?;
     refresh_time_pos(&path);
     let snapshot = update_state(|state| {
@@ -1441,7 +1631,11 @@ pub fn mpv_play(app: AppHandle) -> Result<MpvSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn mpv_pause(app: AppHandle) -> Result<MpvSnapshot, String> {
+pub async fn mpv_play(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_play_sync(app)).await
+}
+
+fn mpv_pause_sync(app: AppHandle) -> Result<MpvSnapshot, String> {
     let path = get_runtime_ipc_path(app.clone())?;
     let _ = set_property(&path, "pause", json!(true))?;
     refresh_time_pos(&path);
@@ -1456,16 +1650,23 @@ pub fn mpv_pause(app: AppHandle) -> Result<MpvSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn mpv_toggle(app: AppHandle) -> Result<MpvSnapshot, String> {
-    if snapshot().paused {
-        mpv_play(app)
-    } else {
-        mpv_pause(app)
-    }
+pub async fn mpv_pause(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_pause_sync(app)).await
 }
 
 #[tauri::command]
-pub fn mpv_stop(app: AppHandle) -> Result<MpvSnapshot, String> {
+pub async fn mpv_toggle(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || {
+        if snapshot().paused {
+            mpv_play_sync(app)
+        } else {
+            mpv_pause_sync(app)
+        }
+    })
+    .await
+}
+
+fn mpv_stop_sync(app: AppHandle) -> Result<MpvSnapshot, String> {
     let path = get_runtime_ipc_path(app.clone())?;
     let _ = command(&path, vec![json!("stop")])?;
     let snapshot = update_state(|state| {
@@ -1481,7 +1682,11 @@ pub fn mpv_stop(app: AppHandle) -> Result<MpvSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn mpv_seek(app: AppHandle, seconds: f64) -> Result<MpvSnapshot, String> {
+pub async fn mpv_stop(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_stop_sync(app)).await
+}
+
+fn mpv_seek_sync(app: AppHandle, seconds: f64) -> Result<MpvSnapshot, String> {
     if !seconds.is_finite() {
         let message = "seek 时间必须是有限数字".to_string();
         emit_error_event(&app, "invalid_seek", &message);
@@ -1505,7 +1710,11 @@ pub fn mpv_seek(app: AppHandle, seconds: f64) -> Result<MpvSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn mpv_set_volume(app: AppHandle, volume: f64) -> Result<MpvSnapshot, String> {
+pub async fn mpv_seek(app: AppHandle, seconds: f64) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_seek_sync(app, seconds)).await
+}
+
+fn mpv_set_volume_sync(app: AppHandle, volume: f64) -> Result<MpvSnapshot, String> {
     ensure_hot_logger();
     HOT_SET_VOLUME.fetch_add(1, Ordering::Relaxed);
     if !volume.is_finite() {
@@ -1531,7 +1740,11 @@ pub fn mpv_set_volume(app: AppHandle, volume: f64) -> Result<MpvSnapshot, String
 }
 
 #[tauri::command]
-pub fn mpv_set_playback_rate(app: AppHandle, playback_rate: f64) -> Result<MpvSnapshot, String> {
+pub async fn mpv_set_volume(app: AppHandle, volume: f64) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_set_volume_sync(app, volume)).await
+}
+
+fn mpv_set_playback_rate_sync(app: AppHandle, playback_rate: f64) -> Result<MpvSnapshot, String> {
     ensure_hot_logger();
     HOT_SET_RATE.fetch_add(1, Ordering::Relaxed);
     if !playback_rate.is_finite() || playback_rate <= 0.0 {
@@ -1556,6 +1769,14 @@ pub fn mpv_set_playback_rate(app: AppHandle, playback_rate: f64) -> Result<MpvSn
     });
     emit_state_event(&app, "set_playback_rate");
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn mpv_set_playback_rate(
+    app: AppHandle,
+    playback_rate: f64,
+) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_set_playback_rate_sync(app, playback_rate)).await
 }
 
 fn probe_http_header_arg(headers: &HashMap<String, String>) -> Option<String> {
@@ -1663,12 +1884,11 @@ fn mpv_probe_once(
 }
 
 #[tauri::command]
-pub fn mpv_probe(app: AppHandle, request: MpvProbeRequest) -> Result<MpvProbeResult, String> {
-    mpv_probe_once(Some(&app), &request)
+pub async fn mpv_probe(app: AppHandle, request: MpvProbeRequest) -> Result<MpvProbeResult, String> {
+    run_mpv_blocking(move || mpv_probe_once(Some(&app), &request)).await
 }
 
-#[tauri::command]
-pub fn mpv_set_audio_filters(
+fn mpv_set_audio_filters_sync(
     app: AppHandle,
     request: MpvAudioFiltersRequest,
 ) -> Result<MpvSnapshot, String> {
@@ -1704,8 +1924,15 @@ pub fn mpv_set_audio_filters(
 }
 
 #[tauri::command]
-pub fn mpv_reload_audio_output(app: AppHandle) -> Result<MpvSnapshot, String> {
-    let path = get_runtime_ipc_path(app.clone())?;
+pub async fn mpv_set_audio_filters(
+    app: AppHandle,
+    request: MpvAudioFiltersRequest,
+) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_set_audio_filters_sync(app, request)).await
+}
+
+fn mpv_reload_audio_output_sync(app: AppHandle) -> Result<MpvSnapshot, String> {
+    let path = get_runtime_ipc_path(app)?;
     // 失败软处理:AO 重建失败不应冒充"播放错误"去触发前端换源/自动下一首,
     // 只记录动作、把错误交给调用方静默处理。
     reload_audio_output(&path)?;
@@ -1718,42 +1945,29 @@ pub fn mpv_reload_audio_output(app: AppHandle) -> Result<MpvSnapshot, String> {
 }
 
 #[tauri::command]
-pub fn mpv_get_state() -> Result<MpvSnapshot, String> {
-    ensure_hot_logger();
-    HOT_GET_STATE.fetch_add(1, Ordering::Relaxed);
-    refresh_time_pos(&current_ipc_path());
-    Ok(snapshot())
+pub async fn mpv_reload_audio_output(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || mpv_reload_audio_output_sync(app)).await
 }
 
 #[tauri::command]
-pub fn mpv_shutdown(app: AppHandle) -> Result<MpvSnapshot, String> {
-    // 直接终止已持有的子进程，不在退出路径等待 MPV IPC 响应。MPV 是本进程创建的
-    // 直接子进程，kill + wait 能可靠回收它，也避免 IPC 卡住导致退出后继续播放。
-    let child = {
-        let mut runtime = match runtime_store().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let child = runtime.child.take();
-        runtime.ipc_path.clear();
-        runtime.listener_started = false;
-        runtime.applied_filters.clear();
-        child
-    };
+pub async fn mpv_get_state() -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(|| {
+        ensure_hot_logger();
+        HOT_GET_STATE.fetch_add(1, Ordering::Relaxed);
+        refresh_time_pos(&current_ipc_path());
+        Ok(snapshot())
+    })
+    .await
+}
 
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+#[tauri::command]
+pub async fn mpv_restart(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || restart_mpv_sync(&app)).await
+}
 
-    let snapshot = update_state(|state| {
-        state.backend_ready = false;
-        state.phase = MpvPhase::Stopped;
-        state.paused = true;
-        state.last_action = Some("shutdown".to_string());
-    });
-    emit_state_event(&app, "shutdown");
-    Ok(snapshot)
+#[tauri::command]
+pub async fn mpv_shutdown(app: AppHandle) -> Result<MpvSnapshot, String> {
+    run_mpv_blocking(move || Ok(shutdown_sync(&app))).await
 }
 
 #[tauri::command]
@@ -1978,5 +2192,51 @@ mod tests {
             first.iter().find(|filter| filter.starts_with("@loud:")),
             second.iter().find(|filter| filter.starts_with("@loud:"))
         );
+    }
+
+    #[test]
+    fn transport_error_detector_matches_ipc_failures() {
+        assert!(is_ipc_transport_error("连接 mpv IPC 失败: Broken pipe"));
+        assert!(is_ipc_transport_error("读取 mpv IPC 响应失败: timed out"));
+        assert!(is_ipc_transport_error("mpv IPC 连接已提前关闭"));
+        assert!(!is_ipc_transport_error("音频 URL 不能为空"));
+        assert!(!is_ipc_transport_error("mpv IPC 命令失败: property not found"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_ipc_command_skips_async_events_and_matches_request_id() {
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "ceru-mpv-ipc-test-{}-{}.sock",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let req: Value = serde_json::from_str(&req_line).unwrap();
+            let req_id = req.get("request_id").and_then(Value::as_u64).unwrap();
+            let async_event = json!({ "event": "idle" }).to_string();
+            let reply = json!({ "request_id": req_id, "data": true, "error": "success" }).to_string();
+            conn.write_all(format!("{async_event}\n{reply}\n").as_bytes())
+                .unwrap();
+            conn.flush().unwrap();
+        });
+
+        let response = send_ipc_command(
+            sock_path.to_string_lossy().as_ref(),
+            json!(["get_property", "pause"]),
+        )
+        .unwrap();
+        assert_eq!(response.get("data"), Some(&json!(true)));
+        assert_eq!(response.get("error"), Some(&json!("success")));
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
     }
 }

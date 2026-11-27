@@ -14,6 +14,8 @@ type NativeLoadOptions = {
   headers?: Record<string, string>
   referrer?: string
   userAgent?: string
+  fadeIn?: boolean
+  fadeInDurationMs?: number
 }
 
 type NativeSnapshot = {
@@ -68,6 +70,27 @@ let lastPlayPublished = false
 let lastPausePublished = false
 let lastCanPlayPublished = false
 let lastAppliedPlaybackRate: number | null = null
+let mediaFileLoaded = false
+let loadSessionToken = 0
+let pendingFadeInDurationMs = 0
+
+export type NativeLoadReadyReason = 'file-loaded' | 'error' | 'buffering' | 'timeout' | 'cancelled'
+export type NativeLoadReadyResult = { ok: boolean; reason: NativeLoadReadyReason }
+
+let activeLoadWaiter: {
+  token: number
+  resolve: (result: NativeLoadReadyResult) => void
+  timer: ReturnType<typeof setTimeout>
+} | null = null
+
+const settleLoadWaiter = (token: number | null, result: NativeLoadReadyResult) => {
+  if (!activeLoadWaiter) return
+  if (token !== null && activeLoadWaiter.token !== token) return
+  const waiter = activeLoadWaiter
+  activeLoadWaiter = null
+  clearTimeout(waiter.timer)
+  waiter.resolve(result)
+}
 
 let clockAnchorMs = 0
 let clockAnchorTime = 0
@@ -384,6 +407,55 @@ const fadeMpvVolume = async (target: number, lengthen = false): Promise<void> =>
   })
 }
 
+const fadeMpvVolumeSmooth = async (
+  fromPercent: number,
+  targetPercent: number,
+  durationMs: number
+): Promise<void> => {
+  const api = mpvApi()
+  if (!api?.setVolume) return
+  const from = Math.max(0, Math.min(100, fromPercent))
+  const target = Math.max(0, Math.min(100, targetPercent))
+  const duration = Math.max(300, Math.min(3000, durationMs))
+  stopVolumeFade()
+  const token = volumeFadeToken
+  if (Math.abs(target - from) < 0.5) {
+    await applyMpvVolumeNow(target, true)
+    return
+  }
+  const startedAt = performance.now()
+  await new Promise<void>((resolve) => {
+    volumeFadeTimer = setInterval(() => {
+      if (token !== volumeFadeToken) {
+        resolve()
+        return
+      }
+      const t = Math.max(0, Math.min(1, (performance.now() - startedAt) / duration))
+      if (t >= 1) {
+        stopVolumeFade()
+        void applyMpvVolumeNow(target, true).catch(() => {})
+        resolve()
+        return
+      }
+      // 缓入曲线：前段更轻柔，随后自然攀升到目标音量，避免刚开播吓人一跳
+      const eased = Math.pow(t, 1.35)
+      const next = from + (target - from) * eased
+      void applyMpvVolumeNow(next).catch(() => {})
+    }, 40)
+  })
+}
+
+const triggerPendingFadeInIfNeeded = () => {
+  if (pendingFadeInDurationMs <= 0) return
+  const ms = pendingFadeInDurationMs
+  pendingFadeInDurationMs = 0
+  if (desiredVolume > 0) {
+    void fadeMpvVolumeSmooth(0, desiredVolume, ms).catch(() => {
+      void applyMpvVolumeNow(desiredVolume, true).catch(() => {})
+    })
+  }
+}
+
 const publishOnce = (event: 'play' | 'pause' | 'ended' | 'error' | 'canplay' | 'seeked' | 'timeupdate') => {
   const store = getAudioStore()
   if (!store) return
@@ -419,7 +491,8 @@ const applyProgressToStore = (
   const paused = snapshotPaused(snapshot)
   const rate = firstNumber(snapshot.playbackRate, snapshot.playback_rate, clockRate) || 1
   const anchored = nextTime > 0 || force ? nextTime : interpolatedTime()
-  armClock(anchored, !paused && Boolean(currentUrl), rate)
+  const allowTick = (mediaFileLoaded || snapshot.phase !== 'loading') && !paused && Boolean(currentUrl)
+  armClock(anchored, allowTick, rate)
   publishLocalProgress(force)
 }
 
@@ -459,8 +532,15 @@ const handleProgress = (payload?: NativeEventPayload | null) => {
 const handleState = (payload?: NativeEventPayload | null) => {
   if (!isNativePlaybackActive()) return
   const snapshot = snapshotFromPayload(payload)
-  applyStateToStore(snapshot, payload)
   const reason = String(payload?.reason || '')
+  if (reason === 'file-loaded') {
+    mediaFileLoaded = true
+    settleLoadWaiter(loadSessionToken, { ok: true, reason: 'file-loaded' })
+    if (!snapshotPaused(snapshot)) {
+      triggerPendingFadeInIfNeeded()
+    }
+  }
+  applyStateToStore(snapshot, payload)
   if (['play', 'pause', 'seek', 'load', 'file-loaded', 'end-file', 'stop'].includes(reason)) {
     applyProgressToStore(snapshot, payload, true)
     if (reason === 'load' || reason === 'file-loaded') {
@@ -470,8 +550,9 @@ const handleState = (payload?: NativeEventPayload | null) => {
     return
   }
   const paused = snapshotPaused(snapshot)
-  if (paused === clockPlaying) {
-    armClock(interpolatedTime(), !paused, clockRate)
+  const shouldTick = (mediaFileLoaded || snapshot.phase !== 'loading') && !paused
+  if (shouldTick !== clockPlaying) {
+    armClock(interpolatedTime(), shouldTick, clockRate)
   }
 }
 
@@ -480,6 +561,8 @@ const handleEnded = (payload?: NativeEventPayload | null) => {
   const now = Date.now()
   if (now < endedGuardUntil) return
   endedGuardUntil = now + 800
+  mediaFileLoaded = false
+  settleLoadWaiter(loadSessionToken, { ok: false, reason: 'cancelled' })
   const store = getAudioStore()
   if (store) store.Audio.isPlay = false
   armClock(store?.Audio.duration || interpolatedTime(), false)
@@ -491,8 +574,14 @@ const handleEnded = (payload?: NativeEventPayload | null) => {
 const handleError = (payload?: NativeEventPayload | null) => {
   const code = String(payload?.code || '')
   if (code === 'mpv_init_failed' || code === 'mpv_listen_failed' || code === 'mpv_ipc_disconnected') {
+    mediaFileLoaded = false
+    settleLoadWaiter(null, { ok: false, reason: 'error' })
     disableNativePlayback(payload?.message || code)
     return
+  }
+  if (code === 'mpv_end_file_error' || code === 'mpv_load_failed') {
+    mediaFileLoaded = false
+    settleLoadWaiter(loadSessionToken, { ok: false, reason: 'error' })
   }
   if (!isNativePlaybackActive()) return
   const now = Date.now()
@@ -576,13 +665,67 @@ const installListeners = () => {
 }
 
 const disableNativePlayback = (reason?: string) => {
+  backend = 'unknown'
+  probePromise = null
   currentUrl = ''
   currentGeneration = 0
+  mediaFileLoaded = false
+  pendingFadeInDurationMs = 0
+  settleLoadWaiter(null, { ok: false, reason: 'cancelled' })
+  lastSentMpvVolume = Number.NaN
   lastAppliedFilterKey = ''
+  lastAppliedPlaybackRate = null
   filterSyncQueue = Promise.resolve()
   stopVolumeFade()
   armClock(0, false)
   if (reason) console.warn('[nativePlayback] mpv 中断:', reason)
+}
+
+let restartPromise: Promise<boolean> | null = null
+
+/**
+ * 重启底层 mpv 进程与事件监听，用于久置/睡眠/IPC 僵死后的强制自愈。
+ */
+export const resetNativePlaybackEngine = async (): Promise<boolean> => {
+  if (restartPromise) return restartPromise
+  restartPromise = (async () => {
+    const api = mpvApi()
+    if (!api?.init || !api?.load) return false
+    stopVolumeFade()
+    currentUrl = ''
+    currentGeneration = 0
+    mediaFileLoaded = false
+    pendingFadeInDurationMs = 0
+    settleLoadWaiter(null, { ok: false, reason: 'cancelled' })
+    lastSentMpvVolume = Number.NaN
+    lastAppliedFilterKey = ''
+    lastAppliedPlaybackRate = null
+    filterSyncQueue = Promise.resolve()
+    lastPlayPublished = false
+    lastPausePublished = false
+    lastCanPlayPublished = false
+    armClock(0, false)
+    try {
+      if (typeof api.restart === 'function') {
+        await api.restart()
+      } else {
+        await api.shutdown?.().catch(() => {})
+        await api.init()
+      }
+      backend = 'mpv'
+      probePromise = null
+      installListeners()
+      return true
+    } catch (error) {
+      backend = 'unknown'
+      probePromise = null
+      console.warn('[nativePlayback] mpv 重启自愈失败:', error)
+      return false
+    } finally {
+      restartPromise = null
+    }
+  })()
+  return restartPromise
 }
 
 export const ensureNativePlayback = async (): Promise<boolean> => {
@@ -669,6 +812,10 @@ export const nativeLoad = async (url: string, options: NativeLoadOptions = {}): 
   const store = getAudioStore()
   if (!store) return false
   stopVolumeFade()
+  loadSessionToken += 1
+  mediaFileLoaded = false
+  pendingFadeInDurationMs = 0
+  settleLoadWaiter(null, { ok: false, reason: 'cancelled' })
   lastPlayPublished = false
   lastPausePublished = false
   lastCanPlayPublished = false
@@ -685,44 +832,130 @@ export const nativeLoad = async (url: string, options: NativeLoadOptions = {}): 
   store.Audio.duration = 0
   store.Audio.isPlay = Boolean(options.autoplay)
   // 0 是合法的滑条值（用户可精确拖到 0% = 静音），只有非有限数才回退到 80。
-  // 旧代码把 0 强行改成 80，导致"拖到底部又弹回去"，见 nativeSetVolume 同款注释。
+  // 旧代码把 0 强行改成 80，导致"拖到底部又弹回"，见 nativeSetVolume 同款注释。
   desiredVolume =
     typeof options.volume === 'number' && Number.isFinite(options.volume)
       ? options.volume
       : store.Audio.volume
   if (!Number.isFinite(desiredVolume)) desiredVolume = 80
   desiredVolume = Math.max(0, Math.min(100, desiredVolume))
-  currentMpvVolume = options.autoplay ? 0 : desiredVolume
+  const useFadeIn = Boolean(options.fadeIn && desiredVolume > 0)
+  const fadeInDurationMs = useFadeIn
+    ? Math.max(300, Math.min(3000, Number(options.fadeInDurationMs) || 1350))
+    : 0
+  currentMpvVolume = useFadeIn ? 0 : desiredVolume
+  const targetMpvVolume = useFadeIn ? 0 : sliderToMpvVolume(desiredVolume)
+  lastSentMpvVolume = targetMpvVolume
   const media = currentNativeMedia(trimmed)
-  try {
-    const snapshot = (await api.load({
-      url: trimmed,
-      headers: options.headers || media.headers,
-      referrer: options.referrer || media.referrer,
-      userAgent: options.userAgent || media.userAgent,
-      autoplay: Boolean(options.autoplay),
-      startTimeSeconds: options.startTime || 0,
-      volume: options.autoplay ? 0 : sliderToMpvVolume(desiredVolume),
-      playbackRate: options.playbackRate || lastPlaybackRate || 1
-    })) as NativeSnapshot
-    currentGeneration = Number(snapshot?.generation || currentGeneration || 0)
-    applyStateToStore(snapshot)
-    applyProgressToStore(snapshot, null, true)
-    armClock(snapshotTime(snapshot) || store.Audio.currentTime || 0, Boolean(options.autoplay), options.playbackRate || lastPlaybackRate || 1)
-    void syncNativeAudioFilters().catch((error) => {
-      console.warn('[nativePlayback] 音效滤镜应用失败，继续直出', error)
-    })
-    publishOnce('canplay')
-    return true
-  } catch (error) {
-    currentUrl = ''
-    lastPlayPublished = false
-    lastPausePublished = false
-    lastCanPlayPublished = false
-    lastAppliedPlaybackRate = null
-    console.error('[nativePlayback] mpv 加载失败', error)
-    throw error
+  const payload = {
+    url: trimmed,
+    headers: options.headers || media.headers,
+    referrer: options.referrer || media.referrer,
+    userAgent: options.userAgent || media.userAgent,
+    autoplay: Boolean(options.autoplay),
+    startTimeSeconds: options.startTime || 0,
+    volume: targetMpvVolume,
+    playbackRate: options.playbackRate || lastPlaybackRate || 1
   }
+  let snapshot: NativeSnapshot
+  try {
+    snapshot = (await api.load(payload)) as NativeSnapshot
+  } catch (firstError) {
+    // 久置/睡眠后若 mpv 进程或 IPC 意外僵死，自动重启引擎后重试一次
+    const restarted = await resetNativePlaybackEngine()
+    if (!restarted) {
+      currentUrl = ''
+      lastPlayPublished = false
+      lastPausePublished = false
+      lastCanPlayPublished = false
+      lastAppliedPlaybackRate = null
+      console.error('[nativePlayback] mpv 加载失败', firstError)
+      throw firstError
+    }
+    try {
+      currentUrl = trimmed
+      snapshot = (await mpvApi().load(payload)) as NativeSnapshot
+    } catch (retryError) {
+      currentUrl = ''
+      lastPlayPublished = false
+      lastPausePublished = false
+      lastCanPlayPublished = false
+      lastAppliedPlaybackRate = null
+      console.error('[nativePlayback] mpv 重建后加载仍失败', retryError)
+      throw retryError
+    }
+  }
+  pendingFadeInDurationMs = fadeInDurationMs
+  currentGeneration = Number(snapshot?.generation || currentGeneration || 0)
+  applyStateToStore(snapshot)
+  applyProgressToStore(snapshot, null, true)
+  // 异步 loadfile 真正 file-loaded 之前不启动假时钟，避免 0 声音却空跑进度条
+  armClock(
+    store.Audio.currentTime || snapshotTime(snapshot) || 0,
+    false,
+    options.playbackRate || lastPlaybackRate || 1
+  )
+  void syncNativeAudioFilters().catch((error) => {
+    console.warn('[nativePlayback] 音效滤镜应用失败，继续直出', error)
+  })
+  publishOnce('canplay')
+  return true
+}
+
+/**
+ * 等待 mpv 对当前 loadfile 完成真实打开（file-loaded）或确认处于缓冲中，
+ * 在指定超时内若既未就绪也未缓冲（而是 core-idle / 出错），立即判失败以便上层换源/重取链。
+ */
+export const waitForNativePlaybackReady = async (
+  timeoutMs = 5000
+): Promise<NativeLoadReadyResult> => {
+  if (!isNativePlaybackActive()) return { ok: false, reason: 'cancelled' }
+  if (mediaFileLoaded) {
+    triggerPendingFadeInIfNeeded()
+    return { ok: true, reason: 'file-loaded' }
+  }
+
+  const token = loadSessionToken
+  const waitResult = await new Promise<NativeLoadReadyResult>((resolve) => {
+    settleLoadWaiter(null, { ok: false, reason: 'cancelled' })
+    const timer = setTimeout(() => {
+      if (activeLoadWaiter?.token === token) {
+        activeLoadWaiter = null
+      }
+      resolve({ ok: false, reason: 'timeout' })
+    }, Math.max(500, timeoutMs))
+    activeLoadWaiter = { token, resolve, timer }
+  })
+
+  if (token !== loadSessionToken) {
+    return { ok: false, reason: 'cancelled' }
+  }
+  if (waitResult.ok || waitResult.reason !== 'timeout') {
+    if (waitResult.ok) triggerPendingFadeInIfNeeded()
+    return waitResult
+  }
+
+  try {
+    const api = mpvApi()
+    const snapshot = (await api?.getState?.()) as
+      | (NativeSnapshot & { core_idle?: boolean; paused_for_cache?: boolean; pausedForCache?: boolean; coreIdle?: boolean })
+      | undefined
+    if (snapshot) {
+      if (snapshot.pausedForCache === true || snapshot.paused_for_cache === true) {
+        triggerPendingFadeInIfNeeded()
+        return { ok: true, reason: 'buffering' }
+      }
+      const coreIdle = snapshot.coreIdle === true || snapshot.core_idle === true
+      if (snapshot.phase === 'playing' && !coreIdle && !snapshotPaused(snapshot)) {
+        mediaFileLoaded = true
+        applyProgressToStore(snapshot, null, true)
+        triggerPendingFadeInIfNeeded()
+        return { ok: true, reason: 'file-loaded' }
+      }
+    }
+  } catch {}
+
+  return { ok: false, reason: 'timeout' }
 }
 
 export const nativePlay = async (): Promise<boolean> => {
@@ -734,11 +967,17 @@ export const nativePlay = async (): Promise<boolean> => {
   stateTransitioning = true
   try {
     stopVolumeFade()
-    await applyMpvVolumeNow(desiredVolume, true)
+    const hasPendingFadeIn = pendingFadeInDurationMs > 0
+    if (!hasPendingFadeIn) {
+      await applyMpvVolumeNow(desiredVolume, true)
+    }
     await api.play()
     store.Audio.isPlay = true
     publishOnce('play')
-    armClock(interpolatedTime(), true, lastPlaybackRate || 1)
+    if (mediaFileLoaded) {
+      armClock(interpolatedTime(), true, lastPlaybackRate || 1)
+      if (hasPendingFadeIn) triggerPendingFadeInIfNeeded()
+    }
     return true
   } catch (error) {
     store.Audio.isPlay = false
@@ -797,6 +1036,7 @@ export const nativeSeek = async (seconds: number): Promise<boolean> => {
 
 export const nativeSetVolume = async (volume: number, transition = false): Promise<boolean> => {
   if (!isNativePlaybackAvailable()) return false
+  pendingFadeInDurationMs = 0
   // 0 是合法值：滑条拖到底就是静音（mpv volume 0），必须原样下发。
   // 旧代码在这里把 0 改写成 80，于是"点到底部又弹回 80%"——用户要的是
   // 精确控制（0%、1% 都能点），所以只对非有限数兜底。
@@ -848,6 +1088,9 @@ export const nativeStop = async (): Promise<void> => {
   const api = mpvApi()
   stopVolumeFade()
   currentUrl = ''
+  mediaFileLoaded = false
+  pendingFadeInDurationMs = 0
+  settleLoadWaiter(null, { ok: false, reason: 'cancelled' })
   lastAppliedFilterKey = ''
   lastPlayPublished = false
   lastPausePublished = false

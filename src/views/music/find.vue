@@ -8,6 +8,7 @@ import LeaderBord from '@renderer/components/Find/LeaderBord.vue'
 import { ChevronDownIcon, PlayCircleIcon } from 'tdesign-icons-vue-next'
 import { useSettingsStore } from '@renderer/store/Settings'
 import { APP_LAUNCH_TS, SESSION_TTL_MS, getSessionCache, setSessionCache } from '@renderer/utils/cache/sessionCache'
+import { onWelcomeOverlayDone, welcomeOverlayDone } from '@renderer/utils/navigation/welcomeTransition'
 import { listCoverUrl } from '@renderer/utils/coverThumb'
 
 interface Playlist {
@@ -65,6 +66,7 @@ const noMore = ref<boolean>(false)
 const showMore = ref<boolean>(false)
 let activeCategoryRequest = 0
 let activeTagsRequest = 0
+let deferredSplashRefreshCancel: (() => void) | null = null
 
 let watchSource: WatchHandle | null = null
 
@@ -177,6 +179,18 @@ const fetchCategoryPlaylists = async (reset = false, force = false): Promise<voi
       const age = Date.now() - fetchedAt
       const freshThisSession = fetchedAt > APP_LAUNCH_TS
       if (!force && freshThisSession && age >= 0 && age < DISCOVER_FRESH_MS) return
+      // 启动遮罩还在融化中且已有秒出缓存时，延后到遮罩卸载后再后台静默刷新，
+      // 避免网络返回与卡片重排抢占启动动画帧。
+      if (!force && !welcomeOverlayDone.value) {
+        if (!deferredSplashRefreshCancel) {
+          deferredSplashRefreshCancel = onWelcomeOverlayDone(() => {
+            deferredSplashRefreshCancel = null
+            if (activeCategoryRequest !== requestId) return
+            void fetchCategoryPlaylists(true, true)
+          })
+        }
+        return
+      }
     } else {
       loading.value = true
       recommendPlaylists.value = []
@@ -297,6 +311,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  deferredSplashRefreshCancel?.()
+  deferredSplashRefreshCancel = null
   if (hoverClearTimer) {
     window.clearTimeout(hoverClearTimer)
     hoverClearTimer = 0

@@ -6,7 +6,7 @@ const appRouter: RouteRecordRaw[] = [
   {
     path: '/',
     name: 'welcome',
-    component: () => import('@renderer/views/welcome/index.vue')
+    redirect: '/home/find'
   },
   {
     path: '/home',

@@ -10,9 +10,10 @@ import { storeToRefs } from 'pinia'
 import { LocalUserDetailStore } from '@renderer/store/LocalUserDetail'
 import { SESSION_TTL_MS, getSessionCache, setSessionCache } from '@renderer/utils/cache/sessionCache'
 import { isAppWindowVisible } from '@renderer/utils/appWindowState'
+import { onWelcomeOverlayDone } from '@renderer/utils/navigation/welcomeTransition'
 import { podcastApi } from '@renderer/api/podcast'
 
-const PREFETCH_DELAY_MS = 1200
+const PREFETCH_DELAY_MS = 500
 let scheduled = false
 
 // —— 与 find.vue 保持同步 ——
@@ -119,13 +120,15 @@ async function prefetchPodcast(): Promise<void> {
   }
 }
 
-/** 进入主页后调用：延迟到空闲、全程只写缓存、每会话一次。 */
+/** 进入主页后调用：等待启动遮罩彻底淡出再预热，避免抢占融化帧。 */
 export function scheduleHomePrefetch(): void {
   if (scheduled) return
   scheduled = true
-  window.setTimeout(() => {
-    if (!isAppWindowVisible()) return
-    void prefetchDiscover()
-    void prefetchPodcast()
-  }, PREFETCH_DELAY_MS)
+  onWelcomeOverlayDone(() => {
+    window.setTimeout(() => {
+      if (!isAppWindowVisible()) return
+      void prefetchDiscover()
+      void prefetchPodcast()
+    }, PREFETCH_DELAY_MS)
+  })
 }

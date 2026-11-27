@@ -10,13 +10,16 @@
 
     <router-view v-slot="{ Component }">
       <Transition
-        :enter-active-class="dissolvingWelcome ? 'pagesApp' : `animate__animated animate__fadeIn pagesApp`"
-        :leave-active-class="dissolvingWelcome ? 'welcome-hold-dissolve pagesApp' : `animate__animated animate__fadeOut pagesApp`"
-        :duration="dissolvingWelcome ? { enter: 1, leave: WELCOME_OVERLAY_LEAVE_MS } : undefined"
+        :css="!welcomeTransitionActive"
+        :enter-active-class="welcomeTransitionActive ? '' : `animate__animated animate__fadeIn pagesApp`"
+        :leave-active-class="welcomeTransitionActive ? '' : `animate__animated animate__fadeOut pagesApp`"
       >
         <component :is="Component" />
       </Transition>
     </router-view>
+
+    <!-- 顶层独立启动星空遮罩：不受路由切换影响，保持粒子穿梭与交叉融化 -->
+    <StartupSplashOverlay v-if="showStartupSplash" @done="showStartupSplash = false" />
 
     <!-- 一起听 Toast —— 全屏播放器未展开时新聊天走这里(节流) -->
     <LtChatToast />
@@ -73,49 +76,12 @@ html.desktop-lyric-window #app {
 }
 </style>
 
-<!-- 启动星空化开：主页先挂在下面，星空遮罩自己保持、线性淡出、再卸载 -->
-<style>
-/* 时长与 welcomeTransition.ts 的 WELCOME_OVERLAY_LEAVE_MS 对齐（= 1000+700+90 = 1.79s）。
-   关键帧把"淡出窗口"压在化开区间：0→55.87% 保持不透明，55.87%→94.97% 线性淡出，
-   94.97%→100% 透明（对应化开结束到遮罩卸载的 90ms 余量）。
-   注意：Worker 路径下此动画被 :root.shuxia-welcome-worker-active 关掉，星空改由 Worker 淡出；
-   这里的 CSS 只是无 Worker 支持时的回退。 */
-.welcome-hold-dissolve.pagesApp {
-  z-index: 30000;
-  pointer-events: none;
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  animation: shuxiaWelcomeHoldDissolve 1.79s linear both;
-  will-change: opacity;
-}
-:root.shuxia-welcome-worker-active .welcome-hold-dissolve.pagesApp {
-  opacity: 1;
-  animation: none;
-}
-@keyframes shuxiaWelcomeHoldDissolve {
-  0%,
-  55.87% {
-    opacity: 1;
-  }
-  94.97%,
-  100% {
-    opacity: 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .welcome-hold-dissolve.pagesApp {
-    animation-duration: 0.01ms !important;
-  }
-}
-</style>
-
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { useSettingsStore } from '@renderer/store/Settings'
+import StartupSplashOverlay from '@renderer/components/StartupSplashOverlay.vue'
 import UpdateDialog from '@renderer/components/UpdateDialog.vue'
 import shareAPI from '@renderer/api/share'
 import { startNasSyncPoller, stopNasSyncPoller } from '@renderer/services/nasSyncPoller'
@@ -123,18 +89,31 @@ import { initIdleSleep, destroyIdleSleep } from './utils/idleSleep'
 import { initAppWindowState, destroyAppWindowState, isAppWindowVisible } from './utils/appWindowState'
 import { startWindowDrag } from './utils/windowDrag'
 import {
-  WELCOME_OVERLAY_LEAVE_MS,
+  markWelcomeOverlayDone,
+  onWelcomeOverlayDone,
+  welcomeOverlayDone,
   welcomeTransitionActive
 } from './utils/navigation/welcomeTransition'
 
 const route = useRoute()
 const router = useRouter()
 const settingsStore = useSettingsStore()
-const dissolvingWelcome = ref(false)
-const stopWelcomeDissolveGuard = router.beforeEach((to, from) => {
-  dissolvingWelcome.value = from.name === 'welcome' && to.path.startsWith('/home')
-  welcomeTransitionActive.value = dissolvingWelcome.value
-})
+
+const isWelcomeInitialPath = () => {
+  const hashPath = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '')
+  const currentPath = String(hashPath || route.path || '/')
+  if (currentPath.includes('desktop-lyric') || currentPath.includes('recognition-worker')) {
+    return false
+  }
+  return (
+    currentPath === '/' ||
+    currentPath === '' ||
+    currentPath === '/home' ||
+    currentPath === '/home/find'
+  )
+}
+
+const showStartupSplash = ref(isWelcomeInitialPath())
 const setDesktopLyricRootState = (enabled: boolean) => {
   document.documentElement.classList.toggle('desktop-lyric-window', enabled)
 }
@@ -143,14 +122,14 @@ watch(
   (path) => setDesktopLyricRootState(String(path || '').startsWith('/desktop-lyric')),
   { immediate: true }
 )
-// 启动页路由是 '/'(welcome)；其它路由（/home/*, /settings 等）视为应用就绪
+// 启动遮罩彻底融化卸载后，才视为应用主内容就绪（用于深链等待队列等）
 // 排除桌面歌词与识别 worker 这种独立窗口
 const isAppReady = computed(() => {
   const p = route.path || ''
   if (p === '/' || p === '') return false
   if (p.startsWith('/desktop-lyric')) return false
   if (p.startsWith('/recognition-worker')) return false
-  return true
+  return welcomeOverlayDone.value
 })
 
 interface DeepLinkQueueOptions {
@@ -310,6 +289,7 @@ watch(isAppReady, (ready) => {
 let unsubShareOpen: (() => void) | null = null
 let unsubPlaylistShareOpen: (() => void) | null = null
 let unsubCloseRequest: (() => void) | null = null
+let cancelNasSyncStartupHook: (() => void) | null = null
 
 // 处理 Ctrl+W / Alt+F4 的关闭请求，模拟点击关闭按钮行为
 const handleWindowCloseRequest = () => {
@@ -332,9 +312,14 @@ const handleWindowCloseRequest = () => {
 }
 
 onMounted(async () => {
-  // Start sync before awaiting optional startup services. Some share/plugin IPC calls can
-  // wait for the sidecar; delaying the poller behind them loses realtime events at launch.
-  startNasSyncPoller()
+  if (!showStartupSplash.value) {
+    markWelcomeOverlayDone()
+  }
+  // 将 NAS 同步延后至启动遮罩彻底卸载后再启动，避免开场动画中途争抢数据库/网络与事件循环。
+  cancelNasSyncStartupHook = onWelcomeOverlayDone(() => {
+    cancelNasSyncStartupHook = null
+    startNasSyncPoller()
+  })
   // 启动时把窗口标题置为软件名(若 PlayMusic 后续挂载且有歌,会立刻覆盖为"歌名 - 歌手")
   try {
     ;(window as any).api?.app?.setTitle?.('树夏Music')
@@ -386,7 +371,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   setDesktopLyricRootState(false)
-  stopWelcomeDissolveGuard()
   unsubShareOpen?.()
   unsubShareOpen = null
   unsubPlaylistShareOpen?.()
@@ -395,6 +379,8 @@ onBeforeUnmount(() => {
   unsubCloseRequest = null
 
   // 销毁闲置休眠监听
+  cancelNasSyncStartupHook?.()
+  cancelNasSyncStartupHook = null
   stopNasSyncPoller()
   destroyIdleSleep()
   destroyAppWindowState()

@@ -1928,6 +1928,7 @@ pub fn run() {
             mpv_set_audio_filters,
             mpv_get_state,
             mpv_reload_audio_output,
+            mpv_restart,
             mpv_debug_hot_ping,
             mpv_shutdown,
             // Native audio
@@ -1972,7 +1973,7 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 commands::node_sidecar::shutdown();
                 let _ = commands::misc::power_save_blocker_stop();
-                let _ = commands::mpv_player::mpv_shutdown(app_handle.clone());
+                let _ = commands::mpv_player::shutdown_sync(&app_handle);
             }
             _ => {}
         });

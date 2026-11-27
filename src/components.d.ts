@@ -91,6 +91,7 @@ declare module 'vue' {
     SImage: typeof import('./components/sImage.vue')['default']
     SongCardActions: typeof import('./components/ListenTogether/parts/SongCardActions.vue')['default']
     SongVirtualList: typeof import('./components/Music/SongVirtualList.vue')['default']
+    StartupSplashOverlay: typeof import('./components/StartupSplashOverlay.vue')['default']
     SvgIcon: typeof import('./components/SvgIcon.vue')['default']
     TAside: typeof import('tdesign-vue-next')['Aside']
     TAvatar: typeof import('tdesign-vue-next')['Avatar']

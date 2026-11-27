@@ -20,6 +20,7 @@ import { exit as exitApp, relaunch as relaunchApp } from '@tauri-apps/plugin-pro
 import { BaseDirectory, remove } from '@tauri-apps/plugin-fs'
 import { checkUpdate, onUpdaterEvent, type UpdaterEvent, type UpdateResult } from './stubs/tauri-plugin-updater'
 import { pluginSandbox } from './utils/plugin/pluginSandbox'
+import { isPlayableUrl } from './utils/audio/playableUrl'
 import convertEventDrivenPlugin from './utils/plugin/converter-event-driven'
 import convertMusicFreePlugin, {
   looksLikeMusicFreePlugin,
@@ -1224,11 +1225,7 @@ function extractMusicUrl(input: any): string {
 }
 
 function isUsableMediaUrl(input: any): input is string {
-  const url = typeof input === 'string' ? input.trim() : extractMusicUrl(input)
-  if (!url) return false
-  if (/^(none|null|undefined|error)(\?|$)/i.test(url)) return false
-  if (/[?&](?:error|errmsg|message)=/i.test(url) && !/^https?:\/\//i.test(url)) return false
-  return /^(?:https?:|blob:|file:|asset:|tauri:|\/\/)/i.test(url)
+  return isPlayableUrl(extractMusicUrl(input) || input)
 }
 
 function hasMediaAuthHeaders(headers: unknown): headers is Record<string, string> {
@@ -2429,7 +2426,7 @@ async function getMusicPluginCandidatesForSource(
 // Keep the Tauri bridge at the same boundary; shortening this makes slow but
 // valid plugin responses look like failures and triggers duplicate work.
 const NODE_URL_DIRECT_TIMEOUT_MS = 30_000
-const NODE_URL_FALLBACK_TIMEOUT_MS = 6000
+const NODE_URL_FALLBACK_TIMEOUT_MS = 15_000
 const NODE_URL_BUILTIN_TIMEOUT_MS = 5000
 const NODE_URL_SUCCESS_TTL_MS = 90_000
 const NODE_URL_FAILURE_TTL_MS = 5_000
@@ -2442,6 +2439,18 @@ const nodeUrlResolutionCache = new Map<
   { at: number; ttl: number; result: UrlResolutionResult }
 >()
 const nodeUrlResolutionInFlight = new Map<string, Promise<UrlResolutionResult>>()
+
+function invalidateNodeUrlResolutionCache(keyOrSongId: string) {
+  const raw = String(keyOrSongId || '').trim()
+  if (!raw) return
+  const parts = raw.split('_')
+  const songIdToken = parts.length >= 3 ? parts.slice(1, -1).join('_') : raw
+  for (const cacheKey of Array.from(nodeUrlResolutionCache.keys())) {
+    if (cacheKey.includes(`::${raw}::`) || (songIdToken && cacheKey.includes(`::${songIdToken}::`))) {
+      nodeUrlResolutionCache.delete(cacheKey)
+    }
+  }
+}
 let nodePluginEntriesCache:
   | { at: number; entries: Promise<any[]> }
   | undefined
@@ -2685,15 +2694,8 @@ async function tryNodePluginUrl(
     }
   }
   if (isUsableMediaUrl(normalized)) {
-    // 服务插件取流地址带鉴权，不能写入持久 URL 缓存。
-    if (cacheKey && !songInfo?._servicePluginId) {
-      const cachedUrl = extractMusicUrl(normalized)
-      invokeNodeMusicUrlCache('save', {
-        key: cacheKey,
-        url: cachedUrl,
-      }).catch(() => undefined)
-      safeInvoke('music_url_cache_save', { key: cacheKey, url: cachedUrl }).catch(() => undefined)
-    }
+    // 持久化 URL 缓存统一交由播放器在确认真实起播（file-loaded）后再写入，
+    // 避免把过期/400/未验证链接提前污染磁盘与 SQLite 缓存。
     recordNodePluginHealth(pluginId, source, true)
     return { data: normalized }
   }
@@ -4093,6 +4095,7 @@ export function createTauriBridge() {
         invoke('mpv_set_audio_filters', { request }),
       getState: () => invoke('mpv_get_state'),
       reloadAudioOutput: () => invoke('mpv_reload_audio_output'),
+      restart: () => invoke('mpv_restart'),
       shutdown: () => invoke('mpv_shutdown'),
       onState: (cb: (payload: any) => void) => onTauriEvent('mpv://state', cb),
       onProgress: (cb: (payload: any) => void) => onTauriEvent('mpv://progress', cb),
@@ -4839,10 +4842,12 @@ export function createTauriBridge() {
         return safeInvoke('music_url_cache_save', { key, url })
       },
       invalidate: async (songId: string) => {
+        invalidateNodeUrlResolutionCache(songId)
         await invokeNodeMusicUrlCache('invalidate', { songId })
         return safeInvoke('music_url_cache_invalidate', { songId })
       },
       clear: async () => {
+        nodeUrlResolutionCache.clear()
         await invokeNodeMusicUrlCache('clear')
         return safeInvoke('music_url_cache_clear')
       },

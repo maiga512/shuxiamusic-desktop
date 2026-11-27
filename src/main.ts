@@ -51,20 +51,27 @@ if (window.location.hash.startsWith('#/desktop-lyric')) {
       console.warn('[plugins] 启动预热失败:', error)
     }
     try {
-      const result = await window.api?.plugins?.syncFeiniuOnStartup?.()
-      if (result?.errors?.length) {
-        console.warn('[飞牛] 启动同步完成但有错误:', result.errors)
-      } else if (result) {
-        console.info('[飞牛] 启动同步完成', {
-          imported: Array.isArray(result.imported) ? result.imported.length : 0,
-          skipped: Array.isArray(result.skipped) ? result.skipped.length : 0,
-        })
-      }
-      if (Array.isArray(result?.imported) && result.imported.length > 0) {
-        window.dispatchEvent(new Event('playlist-updated'))
-      }
+      const { onWelcomeOverlayDone } = await import('./utils/navigation/welcomeTransition')
+      onWelcomeOverlayDone(async () => {
+        try {
+          const result = await window.api?.plugins?.syncFeiniuOnStartup?.()
+          if (result?.errors?.length) {
+            console.warn('[飞牛] 启动同步完成但有错误:', result.errors)
+          } else if (result) {
+            console.info('[飞牛] 启动同步完成', {
+              imported: Array.isArray(result.imported) ? result.imported.length : 0,
+              skipped: Array.isArray(result.skipped) ? result.skipped.length : 0,
+            })
+          }
+          if (Array.isArray(result?.imported) && result.imported.length > 0) {
+            window.dispatchEvent(new Event('playlist-updated'))
+          }
+        } catch (error) {
+          console.warn('[飞牛] 启动同步失败:', error)
+        }
+      })
     } catch (error) {
-      console.warn('[飞牛] 启动同步失败:', error)
+      console.warn('[飞牛] 启动同步排程失败:', error)
     }
   })()
 }
@@ -301,19 +308,31 @@ document.addEventListener(
 )
 
 migrateCeruStorageKeys()
-app.mount('#app')
-startBackgroundUpdateCheck()
 
-// 窗口隐藏时停止自动更新检查，节省CPU
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    stopBackgroundUpdateCheck()
-  } else {
-    startBackgroundUpdateCheck()
+const mountApplication = () => {
+  app.mount('#app')
+  startBackgroundUpdateCheck()
+
+  // 窗口隐藏时停止自动更新检查，节省CPU
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopBackgroundUpdateCheck()
+    } else {
+      startBackgroundUpdateCheck()
+    }
+  })
+
+  if (devStartRoute) {
+    router.replace(devStartRoute).catch(() => undefined)
   }
-})
-
-if (devStartRoute) {
-  router.replace(devStartRoute).catch(() => undefined)
+  void restoreNativeImpactSettings().catch(() => {})
 }
-void restoreNativeImpactSettings().catch(() => {})
+
+// 在星空开场前等待路由（如 / -> /home/find）异步组件预解析完成，
+// 让主页与遮罩第 0 帧一次性就位，杜绝动画中途切路由“咯噔”一下。
+void Promise.race([
+  router.isReady().catch(() => undefined),
+  new Promise<void>((resolve) => window.setTimeout(resolve, 1500))
+]).finally(() => {
+  mountApplication()
+})
